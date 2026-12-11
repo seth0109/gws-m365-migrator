@@ -130,6 +130,7 @@ class _Dest:
         self.created: list[tuple[str, str]] = []  # (folder, subject)
         self.created_read: dict[str, bool] = {}  # subject → isRead it was created with
         self.patches: list[tuple[str, dict[str, Any]]] = []  # (dest message id, body)
+        self.refuse: set[str] = set()  # subjects whose create fails
 
     def get(self, path: str, **kw: Any) -> dict[str, Any]:
         return {"id": "D-UID"}
@@ -139,6 +140,8 @@ class _Dest:
 
     def post(self, path: str, **kw: Any) -> dict[str, Any]:
         folder = path.split("/mailFolders/")[1].split("/")[0]
+        if kw["json"]["subject"] in self.refuse:
+            raise RuntimeError("refused")
         self.created.append((folder, kw["json"]["subject"]))
         self.created_read[kw["json"]["subject"]] = kw["json"]["isRead"]
         return {"id": f"dest-{len(self.created)}"}
@@ -338,3 +341,25 @@ def test_orchestrator_source_client_asks_for_immutable_ids_unless_opted_out(
     assert "Prefer" not in dst._headers()  # destination ids are left as they are
     src, _ = clients(immutable_ids=False)
     assert "Prefer" not in src._headers()
+
+
+def test_a_delta_retries_what_an_earlier_pass_failed_when_it_lists_the_whole_mailbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mailbox, dest = _seeded_mailbox(tmp_path), _Dest()
+    dest.refuse = {"msg 2"}
+    _pass(mailbox, dest, "full", "2026-11-19T12:00:00Z", monkeypatch)
+    assert dest.created == [("inbox", "msg 1"), ("sentitems", "msg 3")]
+    dest.refuse.clear()
+    mailbox.requests.clear()
+
+    # A delta that reads recent mail only never comes past the failed message...
+    _pass(mailbox, dest, "delta", "2026-11-19T15:00:00Z", monkeypatch, replay=False)
+    assert len(dest.created) == 2 and mailbox.mime_downloads() == []
+
+    # ...the default one lists the mailbox, finds it not done, and migrates it. Once.
+    _pass(mailbox, dest, "delta", "2026-11-19T16:00:00Z", monkeypatch)
+    assert dest.created[2:] == [("inbox", "msg 2")]
+    assert mailbox.mime_downloads() == ["imm-2"]
+    _pass(mailbox, dest, "delta", "2026-11-19T17:00:00Z", monkeypatch)
+    assert len(dest.created) == 3

@@ -97,7 +97,7 @@ def test_falls_back_to_json_when_cleanup_unavailable(monkeypatch: pytest.MonkeyP
     # Cleanup can't help (returns None) -> JSON create is the last resort.
     monkeypatch.setattr("migrator.microsoft.mail._cleaned_mime", lambda _raw: None)
     monkeypatch.setattr(
-        "migrator.microsoft.mail._import_via_json", lambda _gc, _u, _f, _raw: "json-id"
+        "migrator.microsoft.mail._import_via_json", lambda _gc, _u, _f, _raw, **_kw: "json-id"
     )
     gc = _FlakyGC(fail_first=1)
     dest = import_mime_message(gc, "u", "inbox", b"From: a\nSubject: hi\n\nbody\n")  # type: ignore[arg-type]
@@ -110,7 +110,7 @@ def test_falls_back_to_json_when_cleaned_also_rejected(monkeypatch: pytest.Monke
         "migrator.microsoft.mail._cleaned_mime", lambda _raw: b"CLEANED\r\n\r\nbody\r\n"
     )
     monkeypatch.setattr(
-        "migrator.microsoft.mail._import_via_json", lambda _gc, _u, _f, _raw: "json-id"
+        "migrator.microsoft.mail._import_via_json", lambda _gc, _u, _f, _raw, **_kw: "json-id"
     )
     gc = _FlakyGC(fail_first=2)  # both original and cleaned 400
     dest = import_mime_message(gc, "u", "inbox", b"From: a\nSubject: hi\n\nbody\n")  # type: ignore[arg-type]
@@ -473,3 +473,324 @@ def test_split_large_attachments_leaves_inline_forward_alone() -> None:
     stripped, attachments = _split_large_attachments(outer.as_bytes())
     assert attachments == []
     assert b"inner" in stripped  # kept in place, not descended into
+
+
+# ── attachments the destination cannot take; nothing incomplete left behind ──
+#
+# Graph has no `attachment: createUploadSession` in the US Government clouds
+# (405 "The OData request is not supported."), and the single POST stops at
+# 3 MB: a larger attachment cannot be put on a message there. What the import
+# may never do is create the message, fail on the attachment and walk away —
+# the job records that as a failed item with no destination id, and every later
+# pass imports the message again next to the incomplete copy.
+
+_GLOBAL = "https://graph.microsoft.com/v1.0"
+_GCC_HIGH = "https://graph.microsoft.us/v1.0"
+_3MB = 3 * 1024 * 1024
+_CREATE = "/users/u/mailFolders/inbox/messages"
+_ATTACH = "/users/u/messages/id-1/attachments"
+
+
+def _status(code: int) -> httpx.HTTPStatusError:
+    req = httpx.Request("POST", "https://graph.example/x")
+    return httpx.HTTPStatusError("boom", request=req, response=httpx.Response(code, request=req))
+
+
+class _MailboxGC:
+    """A destination mailbox in the cloud `base_url` names. `refuse` maps the
+    ordinal of a POST to what it raises; `delete_error` makes every DELETE fail."""
+
+    def __init__(self, base_url: str = _GLOBAL) -> None:
+        self.base_url = base_url
+        self.posts: list[tuple[str, dict[str, object]]] = []
+        self.puts: list[int] = []
+        self.deleted: list[str] = []
+        self.refuse: dict[int, Exception] = {}
+        self.delete_error: Exception | None = None
+
+    def post(self, path: str, user_key: str | None = None, **kwargs: object) -> dict[str, str]:
+        self.posts.append((path, kwargs))
+        if (exc := self.refuse.get(len(self.posts))) is not None:
+            raise exc
+        if path.endswith("/createUploadSession"):
+            return {"uploadUrl": "https://upload.example/session"}
+        return {"id": f"id-{len(self.posts)}"}
+
+    def put_raw(self, url: str, data: bytes, user_key: str | None = None, **kw: object) -> None:
+        self.puts.append(len(data))
+
+    def delete(self, path: str, user_key: str | None = None, **kwargs: object) -> None:
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted.append(path)
+
+    def paths(self) -> list[str]:
+        return [path for path, _ in self.posts]
+
+
+def _with_attachments(*files: tuple[str, int]) -> bytes:
+    from email.message import EmailMessage
+
+    m = EmailMessage()
+    m["Subject"] = "Drawings"
+    m["From"] = "a@x.com"
+    m["To"] = "b@y.com"
+    m["Date"] = "Tue, 09 Dec 2025 13:42:55 +0000"
+    m.set_content("see attached")
+    for name, size in files:
+        m.add_attachment(b"x" * size, maintype="application", subtype="pdf", filename=name)
+    return m.as_bytes()
+
+
+@pytest.mark.parametrize(
+    ("base_url", "offered"),
+    [
+        (_GLOBAL, True),
+        ("https://microsoftgraph.chinacloudapi.cn/v1.0", True),
+        (_GCC_HIGH, False),
+        ("https://dod-graph.microsoft.us/v1.0", False),
+    ],
+)
+def test_upload_sessions_are_offered_everywhere_but_the_us_government_clouds(
+    base_url: str, offered: bool
+) -> None:
+    from migrator.microsoft.mail import upload_sessions_offered
+
+    assert upload_sessions_offered(_MailboxGC(base_url)) is offered  # type: ignore[arg-type]
+
+
+def test_gcc_high_gets_a_note_in_place_of_an_attachment_over_3_mb() -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    gc = _MailboxGC(_GCC_HIGH)
+    omitted: list[OmittedAttachment] = []
+    dest = import_json_message(
+        gc, "u", "inbox",  # type: ignore[arg-type]
+        _with_attachments(("plan.pdf", _3MB + 1), ("memo.pdf", 10)), omitted=omitted,
+    )
+
+    assert dest == "id-1"
+    # Decided before the create, so the upload session is never asked for — and
+    # with the note in its place everything fits the one request.
+    assert gc.paths() == [_CREATE] and gc.puts == [] and gc.deleted == []
+    sent = {a["name"]: a for a in gc.posts[0][1]["json"]["attachments"]}  # type: ignore[index]
+    assert set(sent) == {"plan.pdf (not migrated).txt", "memo.pdf"}
+    assert base64.b64decode(sent["memo.pdf"]["contentBytes"]) == b"x" * 10
+    note = sent["plan.pdf (not migrated).txt"]
+    assert note["contentType"] == "text/plain"
+    text = base64.b64decode(note["contentBytes"]).decode("ascii")
+    assert "File: plan.pdf" in text and "Size: 3.0 MB" in text and "application/pdf" in text
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1)]
+    assert str(omitted[0]) == "plan.pdf (3.0 MB)"
+
+
+def test_an_attachment_of_exactly_3_mb_still_goes_in_a_single_post() -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    gc = _MailboxGC(_GCC_HIGH)
+    omitted: list[OmittedAttachment] = []
+    import_json_message(
+        gc, "u", "inbox", _with_attachments(("plan.pdf", _3MB)), omitted=omitted  # type: ignore[arg-type]
+    )
+    assert gc.paths() == [_CREATE, _ATTACH] and omitted == []
+    assert len(base64.b64decode(gc.posts[1][1]["json"]["contentBytes"])) == _3MB  # type: ignore[index]
+
+
+def test_an_inline_image_over_3_mb_becomes_a_plain_note_with_its_name_intact() -> None:
+    from email.message import EmailMessage
+
+    from migrator.microsoft.mail import import_json_message
+
+    m = EmailMessage()
+    m["Subject"] = "Foto"
+    m["To"] = "b@y.com"
+    m.set_content("<p><img src='cid:img1'></p>", subtype="html")
+    m.add_related(
+        b"x" * (_3MB + 1), maintype="image", subtype="jpeg", cid="<img1>", filename="Größe.jpg"
+    )
+
+    gc = _MailboxGC(_GCC_HIGH)
+    import_json_message(gc, "u", "inbox", m.as_bytes())  # type: ignore[arg-type]
+    (note,) = gc.posts[0][1]["json"]["attachments"]  # type: ignore[index]
+    assert note["name"] == "Größe.jpg (not migrated).txt"
+    assert "isInline" not in note and "contentId" not in note  # nothing the body could show
+    raw = base64.b64decode(note["contentBytes"])
+    assert raw.startswith(b"\xef\xbb\xbf")  # says "UTF-8" to whatever opens it
+    assert "File: Größe.jpg" in raw.decode("utf-8-sig")
+
+
+def test_fail_policy_refuses_before_anything_is_created() -> None:
+    from migrator.microsoft.mail import AttachmentTooLarge, import_json_message
+
+    gc = _MailboxGC(_GCC_HIGH)
+    with pytest.raises(AttachmentTooLarge, match=r"'plan\.pdf' \(3\.0 MB\).*oversize_attachments"):
+        import_json_message(
+            gc, "u", "inbox",  # type: ignore[arg-type]
+            _with_attachments(("memo.pdf", 10), ("plan.pdf", _3MB + 1)), oversize="fail",
+        )
+    assert gc.posts == [] and gc.deleted == []
+
+
+@pytest.mark.parametrize("oversize", ["placeholder", "fail"])
+def test_where_sessions_exist_a_large_attachment_is_uploaded_whatever_the_policy(
+    oversize: str,
+) -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    gc = _MailboxGC(_GLOBAL)
+    omitted: list[OmittedAttachment] = []
+    import_json_message(
+        gc, "u", "inbox", _with_attachments(("plan.pdf", _3MB + 1)),  # type: ignore[arg-type]
+        oversize=oversize, omitted=omitted,
+    )
+    assert gc.paths() == [_CREATE, f"{_ATTACH}/createUploadSession"]
+    assert sum(gc.puts) == _3MB + 1
+    assert omitted == [] and gc.deleted == []
+
+
+def test_a_failed_attachment_takes_the_created_message_with_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from migrator.microsoft.mail import import_json_message
+
+    monkeypatch.setattr("migrator.microsoft.mail._MAX_INLINE_ATTACH_TOTAL", 4)
+    gc = _MailboxGC()
+    gc.refuse = {3: RuntimeError("connection lost")}  # create, a.pdf, then b.pdf fails
+    with pytest.raises(RuntimeError, match="connection lost"):
+        import_json_message(
+            gc, "u", "inbox", _with_attachments(("a.pdf", 10), ("b.pdf", 10))  # type: ignore[arg-type]
+        )
+    # The copy holding a.pdf only is gone: the item fails with nothing behind it.
+    assert gc.deleted == ["/users/u/messages/id-1"]
+
+
+def test_a_copy_that_cannot_be_removed_is_reported_with_its_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from migrator.microsoft.mail import IncompleteImport, import_json_message
+
+    monkeypatch.setattr("migrator.microsoft.mail._MAX_INLINE_ATTACH_TOTAL", 4)
+    gc = _MailboxGC()
+    gc.refuse = {2: RuntimeError("connection lost")}
+    gc.delete_error = RuntimeError("still down")
+    with pytest.raises(IncompleteImport) as info:
+        import_json_message(gc, "u", "inbox", _with_attachments(("a.pdf", 10)))  # type: ignore[arg-type]
+    assert info.value.dest_id == "id-1"  # what the job has to remember
+    assert "connection lost" in str(info.value) and "still down" in str(info.value)
+
+
+def test_a_405_from_a_cloud_not_known_to_lack_sessions_gets_the_same_answer() -> None:
+    from migrator.microsoft.mail import (
+        AttachmentTooLarge,
+        OmittedAttachment,
+        import_json_message,
+    )
+
+    raw = _with_attachments(("plan.pdf", _3MB + 1))
+    gc = _MailboxGC(_GLOBAL)
+    gc.refuse = {2: _status(405)}  # the answer GCC High gives to createUploadSession
+    omitted: list[OmittedAttachment] = []
+    import_json_message(gc, "u", "inbox", raw, omitted=omitted)  # type: ignore[arg-type]
+    assert gc.paths() == [_CREATE, f"{_ATTACH}/createUploadSession", _ATTACH]
+    assert gc.posts[2][1]["json"]["name"] == "plan.pdf (not migrated).txt"  # type: ignore[index]
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1)] and gc.deleted == []
+
+    # Under "fail" the message exists by the time the cloud says no: it goes again.
+    gc = _MailboxGC(_GLOBAL)
+    gc.refuse = {2: _status(405)}
+    with pytest.raises(AttachmentTooLarge):
+        import_json_message(gc, "u", "inbox", raw, oversize="fail")  # type: ignore[arg-type]
+    assert gc.deleted == ["/users/u/messages/id-1"]
+
+    # Any other refusal of the session is an error like any other: no note.
+    gc = _MailboxGC(_GLOBAL)
+    gc.refuse = {2: _status(403)}
+    with pytest.raises(httpx.HTTPStatusError):
+        import_json_message(gc, "u", "inbox", raw)  # type: ignore[arg-type]
+    assert gc.paths() == [_CREATE, f"{_ATTACH}/createUploadSession"]
+    assert gc.deleted == ["/users/u/messages/id-1"]
+
+
+def test_mime_mode_follows_the_same_rules() -> None:
+    from migrator.microsoft.mail import AttachmentTooLarge, OmittedAttachment
+
+    raw = _with_attachments(("plan.pdf", _3MB + 1), ("memo.pdf", 10))
+
+    gc = _MailboxGC(_GCC_HIGH)
+    omitted: list[OmittedAttachment] = []
+    assert import_mime_message(gc, "u", "inbox", raw, omitted=omitted) == "id-1"  # type: ignore[arg-type]
+    assert gc.paths() == [_CREATE, _ATTACH, _ATTACH]
+    assert [kw["json"]["name"] for _, kw in gc.posts[1:]] == [  # type: ignore[index]
+        "plan.pdf (not migrated).txt", "memo.pdf",
+    ]
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1)]
+
+    gc = _MailboxGC(_GCC_HIGH)
+    with pytest.raises(AttachmentTooLarge):
+        import_mime_message(gc, "u", "inbox", raw, oversize="fail")  # type: ignore[arg-type]
+    assert gc.posts == []
+
+    gc = _MailboxGC(_GLOBAL)
+    gc.refuse = {2: RuntimeError("connection lost")}  # the session for plan.pdf
+    with pytest.raises(RuntimeError, match="connection lost"):
+        import_mime_message(gc, "u", "inbox", raw)  # type: ignore[arg-type]
+    assert gc.deleted == ["/users/u/messages/id-1"]
+
+
+@pytest.mark.parametrize("size", range(7))
+def test_b64_size_is_the_decoded_length(size: int) -> None:
+    from migrator.microsoft.mail import _b64_size
+
+    assert _b64_size(base64.b64encode(b"x" * size).decode()) == size
+
+
+def test_discarding_a_message_that_is_already_gone_is_not_an_error() -> None:
+    from migrator.microsoft.mail import discard_message
+
+    gc = _MailboxGC()
+    gc.delete_error = _status(404)
+    discard_message(gc, "u", "m1")  # type: ignore[arg-type]
+    gc.delete_error = _status(503)
+    with pytest.raises(httpx.HTTPStatusError):
+        discard_message(gc, "u", "m1")  # type: ignore[arg-type]
+
+
+def test_the_cleanup_as_it_goes_over_the_wire_in_gcc_high(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from migrator.microsoft.graph_client import GraphClient
+    from migrator.microsoft.mail import import_json_message
+
+    class _Tokens:
+        def get_token(self) -> str:
+            return "tok"
+
+    seen: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req)
+        if req.method == "DELETE":
+            return httpx.Response(204)
+        if req.url.path.endswith("/attachments"):
+            return httpx.Response(413, json={"error": {"code": "RequestEntityTooLarge"}})
+        return httpx.Response(201, json={"id": "M1"})
+
+    monkeypatch.setattr("migrator.microsoft.mail._MAX_INLINE_ATTACH_TOTAL", 4)
+    gc = GraphClient(
+        _Tokens(), base_url=_GCC_HIGH,  # type: ignore[arg-type]
+        global_limiter_name="test_mail_unthrottled",
+    )
+    gc._client.close()
+    gc._client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        import_json_message(
+            gc, "D-UID", "inbox", _with_attachments(("plan.pdf", _3MB + 1), ("memo.pdf", 10))
+        )
+    assert [(r.method, r.url.path) for r in seen] == [
+        ("POST", "/v1.0/users/D-UID/mailFolders/inbox/messages"),
+        ("POST", "/v1.0/users/D-UID/messages/M1/attachments"),  # the note, refused
+        ("DELETE", "/v1.0/users/D-UID/messages/M1"),
+    ]
+    assert all(r.url.host == "graph.microsoft.us" for r in seen)
+    assert seen[-1].headers["Authorization"] == "Bearer tok"

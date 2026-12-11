@@ -48,3 +48,27 @@ def test_report_includes_namespaced_and_unconfigured_workloads(tmp_path: Path) -
     assert "calendar" in html
     # Failure detail is reported.
     assert "boom" in html
+
+
+def test_report_lists_what_was_migrated_with_something_left_out_as_text(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    cfg = _config(db)
+    init_db(db)
+    with session_scope() as s:
+        upsert_item(s, "alice@old.com", "mail", "m1", dest_id="d1", status="done")
+        upsert_item(
+            s, "alice@old.com", "mail", "m2", dest_id="d2", status="done",
+            last_error="attachment(s) over 3 MB left out: plan.pdf (7.5 MB) "
+                       "| subject: <b>Q4</b> & more",
+        )
+
+    out = tmp_path / "report.html"
+    generate_report(cfg, out)
+    html = out.read_text(encoding="utf-8")
+
+    section = html.split("Migrated with something left out")[1]
+    assert "<td>m2</td>" in section and "<td>m1</td>" not in section
+    assert "plan.pdf (7.5 MB)" in section
+    # A subject is whatever the sender typed: it goes into the page as text.
+    assert "&lt;b&gt;Q4&lt;/b&gt; &amp; more" in section and "<b>Q4</b>" not in html
+    assert html.count("<td class='done'>2</td>") == 1  # and it still counts as done

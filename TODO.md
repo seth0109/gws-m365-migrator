@@ -4,6 +4,38 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 attachments over 3 MB in GCC High, incomplete imports)
+
+Found on a live commercial → GCC High cutover.
+
+- **A failed attachment no longer leaves a half-imported message, and a retry
+  no longer duplicates it.** The JSON import (and the large-message path of
+  the MIME import) creates the message and then adds its attachments. When
+  an add failed, the created message stayed at the destination, the item
+  was recorded `failed` without a `dest_id`, and every pass that listed it
+  again (every full pass, and every delta of a Microsoft 365 source with
+  `replay_read_state`) imported it once more next to the incomplete copy.
+  Now the message is deleted again when its attachments cannot all be added
+  (`_attach_all` / `discard_message`); if the delete fails as well the copy's
+  id is kept on the failed row (`IncompleteImport`) and removed before the
+  next attempt. Microsoft's `message: delete` page lists the call for every
+  cloud but does not say where the item goes (Deleted Items or the
+  recoverable-items folder); **the cleanup is unverified against a live
+  tenant.**
+- **Attachments over 3 MB in GCC High / DoD: the message is migrated with a
+  note in the attachment's place.** `attachment: createUploadSession` is not
+  available in the US Government clouds (Microsoft's national-cloud table;
+  live: `405 ErrorInvalidRequest`, "The OData request is not supported."),
+  so every such message failed, on every pass. `workloads.mail.
+  oversize_attachments: placeholder` (default) imports the message with a
+  text file `<name> (not migrated).txt` for each such attachment and records
+  what was left out on the `done` row; `fail` leaves the message unmigrated
+  and creates nothing. Decided before the message is created, so no request
+  is wasted on the session. The run logs each message and a count per user,
+  every later run prints the total, and `validate` lists them.
+- **The `validate` report escapes its cells** (error texts, and now subjects,
+  are text from the mailboxes, not markup).
+
 ## Recently completed (2026-12-11 `provision-onedrive`)
 
 - **`migrator provision-onedrive` creates the missing OneDrives ahead of the
@@ -279,15 +311,50 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
 
 ## Open — Correctness / data fidelity
 
-- **Verify on the pilot: creating events with attendees may send invitations.**
-  Graph sends meeting requests when an event is created with attendees (the
-  mailbox owner becomes organizer) and cancellations on DELETE of a meeting;
-  `_map_event` and the M365 `_EVENT_FIELDS` both carry attendees, and the
-  identity remap makes those addresses live. Events where the user was only an
-  attendee are recreated with the user as organizer. Not verifiable without a
-  tenant — migrate one meeting into a pilot mailbox and check attendee inboxes
-  before any calendar run. **Change adds (if confirmed):** a
-  `workloads.calendar` option to strip attendees into the body text.
+- **Creating events with attendees sends invitations — confirmed live
+  (2026-12-11): do not run `calendar` into a tenant whose users are live.**
+  A calendar full pass after a cutover sent a meeting invitation to every
+  attendee of every migrated event. Microsoft's `Create event` page: "When
+  you create an event that includes attendees, the server sends invitations
+  to all attendees ... and can't be configured." `_map_event` and the M365
+  `_EVENT_FIELDS` both carry attendees, and the identity remap makes those
+  addresses live. Every event is also recreated with the mailbox owner as
+  organizer, including meetings someone else organised, so a later edit or
+  delete of the copy (by the user, or by a delta's PATCH / DELETE) notifies
+  the attendees again. Until this is changed, set
+  `workloads.calendar.enabled: false` for post-cutover runs. **Change adds
+  (design not settled):** migrate events as appointments without attendees
+  (names kept in the body) by default, optionally keeping attendees only on
+  upcoming meetings the migrated user organised.
+
+- **Attachments over 3 MB do not reach GCC High / DoD mailboxes.** Graph
+  cannot add them there (see Recently completed); the message arrives with a
+  note instead. **Change adds:** an `oversize_attachments` mode that uploads
+  the file to the user's OneDrive (drive upload sessions do exist in those
+  clouds) and puts the link in the note; or another transport for such
+  messages. Microsoft's mailbox import API is listed as not available in
+  the US Government clouds, so it is not one.
+
+- **Incomplete copies from runs before 2026-12-11 are still in the
+  destination mailboxes.** Each failed attempt at a message with an
+  attachment over 3 MB left one copy (body plus the attachments added before
+  the failing one), and nothing recorded its id. The retry now adds one
+  complete copy and leaves those alone. They can be identified exactly from
+  `migrator.log`: every `POST .../users/<id>/messages/<id>/attachments/
+  createUploadSession` that answered 405 names the destination user and the
+  incomplete message (ids are regular ids: one the user has since moved is
+  no longer found). **Change adds:** a cleanup command that reads those ids
+  from the log, lists them (dry run), and deletes them on request.
+
+- **JSON import stores message content as "headers" when the source MIME has
+  bare-LF line endings.** `_header_text` cuts the original header block at the
+  first CRLF CRLF of the *un-normalized* bytes; a message with bare LF (what
+  `_normalize_crlf` says Gmail's `format=raw` returns) has none, so the first
+  32 KB of the whole message, body included, goes into
+  `PidTagTransportMessageHeaders`. Microsoft 365 and IMAP sources deliver CRLF
+  and are not affected. **Change adds:** build the property from the
+  normalized bytes (one line in `import_json_message`) and a test with a
+  bare-LF message.
 
 - **`multi_label_policy: categories` still duplicates.** `resolve_label_placement`
   returns the system folders *plus* the primary user-label folder, so an Inbox

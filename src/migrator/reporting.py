@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -80,16 +81,35 @@ def generate_report(cfg: Config, output_path: Path) -> None:
                 "error": row.last_error or "",
             })
 
-    _write_html(rows, failures, output_path)
+        # Migrated, but not whole: mail whose attachment over 3 MB the
+        # destination cloud could not take (mail_job records what is missing).
+        incomplete: list[dict[str, Any]] = []
+        incomplete_rows = s.execute(
+            select(ItemMap)
+            .where(ItemMap.status == "done", ItemMap.last_error.is_not(None))
+            .order_by(ItemMap.user_email, ItemMap.workload)
+        ).scalars().all()
+        for row in incomplete_rows:
+            incomplete.append({
+                "user": row.user_email,
+                "workload": row.workload,
+                "source_id": row.source_id,
+                "note": row.last_error or "",
+            })
+
+    _write_html(rows, failures, incomplete, output_path)
 
 
 def _write_html(
     rows: list[dict[str, Any]],
     failures: list[dict[str, Any]],
+    incomplete: list[dict[str, Any]],
     output_path: Path,
 ) -> None:
+    # Error texts and notes carry what the mailboxes hold (subjects, file
+    # names, Graph's answers): text, never markup.
     html_rows = "\n".join(
-        f"<tr><td>{r['user']}</td><td>{r['workload']}</td>"
+        f"<tr><td>{escape(r['user'])}</td><td>{escape(r['workload'])}</td>"
         f"<td class='done'>{r['done']}</td>"
         f"<td class='fail'>{r['failed']}</td>"
         f"<td>{r['skipped']}</td>"
@@ -98,9 +118,15 @@ def _write_html(
     )
 
     fail_rows = "\n".join(
-        f"<tr><td>{f['user']}</td><td>{f['workload']}</td>"
-        f"<td>{f['source_id']}</td><td>{f['error']}</td></tr>"
+        f"<tr><td>{escape(f['user'])}</td><td>{escape(f['workload'])}</td>"
+        f"<td>{escape(f['source_id'])}</td><td>{escape(f['error'])}</td></tr>"
         for f in failures
+    )
+
+    incomplete_rows = "\n".join(
+        f"<tr><td>{escape(i['user'])}</td><td>{escape(i['workload'])}</td>"
+        f"<td>{escape(i['source_id'])}</td><td>{escape(i['note'])}</td></tr>"
+        for i in incomplete
     )
 
     html = f"""<!DOCTYPE html>
@@ -128,6 +154,14 @@ th {{ background: #f4f4f4; }}
 <table>
 <tr><th>User</th><th>Workload</th><th>Source ID</th><th>Error</th></tr>
 {fail_rows}
+</table>
+<h2>Migrated with something left out</h2>
+<p>These items are at the destination, but not whole: an attachment over 3 MB cannot be
+added to a message in a Microsoft 365 cloud without attachment upload sessions (GCC High,
+DoD). A short text file stands in for each one.</p>
+<table>
+<tr><th>User</th><th>Workload</th><th>Source ID</th><th>Left out</th></tr>
+{incomplete_rows}
 </table>
 </body>
 </html>"""

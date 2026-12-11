@@ -77,6 +77,22 @@ def count_failed_items_since(session: Session, since: datetime) -> int:
     return count
 
 
+def count_items_left_incomplete(session: Session) -> int:
+    """Migrated mail that is missing something the destination could not take
+    (an attachment over 3 MB in a cloud without upload sessions): `done`, with
+    what was left out in `last_error`."""
+    count: int = session.execute(
+        select(func.count())
+        .select_from(ItemMap)
+        .where(
+            ItemMap.workload == "mail",
+            ItemMap.status == "done",
+            ItemMap.last_error.is_not(None),
+        )
+    ).scalar_one()
+    return count
+
+
 def is_done(session: Session, user_email: str, workload: str, source_id: str) -> bool:
     row = session.execute(
         select(ItemMap.status)
@@ -131,18 +147,23 @@ class ItemState(NamedTuple):
     status: str
     dest_id: str | None
     source_hash: str | None
+    # Why a failed item failed. On a `done` mail item: what was left out of
+    # the migrated copy (see count_items_left_incomplete).
+    last_error: str | None = None
 
 
 def get_item_state(
     session: Session, user_email: str, workload: str, source_id: str
 ) -> ItemState | None:
-    """Status, destination id and source hash of an item, or None if never seen.
+    """Status, destination id, source hash and note of an item, or None if never seen.
 
     A non-null `dest_id` means the item exists at the destination regardless of
     `status` (an update that failed keeps its dest_id), so callers PATCH it
     rather than creating a duplicate."""
     row = session.execute(
-        select(ItemMap.status, ItemMap.dest_id, ItemMap.source_hash).where(
+        select(
+            ItemMap.status, ItemMap.dest_id, ItemMap.source_hash, ItemMap.last_error
+        ).where(
             ItemMap.user_email == user_email,
             ItemMap.workload == workload,
             ItemMap.source_id == source_id,

@@ -46,6 +46,7 @@ class _DestGC:
 
     def __init__(self, fail_posts: set[int] | None = None, fail_patches: bool = False) -> None:
         self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.deletes: list[str] = []
         self.post_count = 0
         self.patches: list[tuple[str, dict[str, Any]]] = []
         self.fail_posts = fail_posts or set()
@@ -73,8 +74,18 @@ class _DestGC:
 
     patch_status = 0  # set to an HTTP status to make every PATCH fail with it
 
+    def delete(self, path: str, **kwargs: Any) -> None:
+        if self.fail_deletes:
+            raise RuntimeError("delete boom")
+        self.deletes.append(path)
 
-def _config(import_mode: str = "json", replay: bool = True) -> Config:
+    fail_deletes = False
+    base_url = "https://graph.microsoft.com/v1.0"  # the cloud this mailbox is in
+
+
+def _config(
+    import_mode: str = "json", replay: bool = True, oversize: str = "placeholder"
+) -> Config:
     return Config.model_validate({
         "source": {
             "type": "google_workspace",
@@ -85,7 +96,10 @@ def _config(import_mode: str = "json", replay: bool = True) -> Config:
             "type": "microsoft365", "tenant_id": "t", "client_id": "c", "client_secret": "s",
         },
         "users": [{"source_id": "a@old.com", "dest_id": "a@new.com"}],
-        "workloads": {"mail": {"import_mode": import_mode, "replay_read_state": replay}},
+        "workloads": {"mail": {
+            "import_mode": import_mode, "replay_read_state": replay,
+            "oversize_attachments": oversize,
+        }},
     })
 
 
@@ -108,6 +122,7 @@ def _run(
     fresh_db: bool = True,
     cursor: str = "hist-42",
     replay: bool = True,
+    oversize: str = "placeholder",
 ) -> _MailSource:
     if fresh_db:
         init_db(tmp_path / "state.db")
@@ -115,7 +130,7 @@ def _run(
     ctx = JobContext(
         user=UserMapping(source_id="a@old.com", dest_id="a@new.com"),
         source=source, dest_gc=gc, mode=mode,  # type: ignore[arg-type]
-        config=_config(import_mode, replay),
+        config=_config(import_mode, replay, oversize),
     )
     run_mail(ctx)
     return source
@@ -413,3 +428,162 @@ def test_row_recorded_before_state_tracking_gets_the_whole_state_once(tmp_path: 
     gc.patches.clear()
     _run(tmp_path, now, gc, mode="delta", fresh_db=False)
     assert gc.patches == []
+
+
+# ── attachments the destination cannot take; nothing incomplete left behind ──
+
+_GCC_HIGH = "https://graph.microsoft.us/v1.0"
+_NOTE = "attachment(s) over 3 MB left out: plan.pdf (3.0 MB) | subject: {} drawings"
+
+
+def _attached(msg_id: str, size: int = 3 * 1024 * 1024 + 1, unread: bool = False) -> SourceMessage:
+    """A message carrying plan.pdf — by default just over what a single POST takes."""
+    from email.message import EmailMessage
+
+    m = EmailMessage()
+    m["Subject"] = f"{msg_id} drawings"
+    m["From"] = "x@old.com"
+    m["To"] = "a@old.com"
+    m["Date"] = "Tue, 09 Dec 2025 13:42:55 +0000"
+    m.set_content("see attached")
+    m.add_attachment(b"x" * size, maintype="application", subtype="pdf", filename="plan.pdf")
+    return SourceMessage(
+        source_id=msg_id, raw_mime=m.as_bytes(), folder_paths=["Inbox"],
+        subject=f"{msg_id} drawings", is_read=not unread,
+        state_hash=mail_state_hash(not unread, False, []),
+    )
+
+
+def _gcc_high(**kwargs: Any) -> _DestGC:
+    gc = _DestGC(**kwargs)
+    gc.base_url = _GCC_HIGH
+    return gc
+
+
+def _notes() -> dict[str, str | None]:
+    from sqlalchemy import select
+
+    with session_scope() as s:
+        return dict(s.execute(select(ItemMap.source_id, ItemMap.last_error)).all())  # type: ignore[arg-type]
+
+
+def test_gcc_high_migrates_the_message_and_records_what_it_left_out(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    gc = _gcc_high()
+    with caplog.at_level("WARNING"):
+        _run(tmp_path, [_attached("m1"), _msg("m2")], gc)
+
+    assert _item_statuses() == {"m1": ("done", "dest-1"), "m2": ("done", "dest-2")}
+    assert _notes() == {"m1": _NOTE.format("m1"), "m2": None}
+    assert not any("createUploadSession" in path for path, _ in gc.posts)
+    assert gc.deletes == []
+    with session_scope() as s:
+        assert get_cursor(s, "a@old.com", "mail") == "hist-42"  # migrated: not a failure
+    said = " ".join(caplog.text.split())
+    assert "Message m1 imported without plan.pdf (3.0 MB)" in said
+    assert "1 message(s) for a@old.com were imported without 1 attachment(s) over 3 MB" in said
+
+    _run(tmp_path, [_attached("m1"), _msg("m2")], gc, fresh_db=False)
+    assert len(gc.posts) == 2  # done is done: it is never imported a second time
+
+
+def test_a_delta_completes_what_an_earlier_run_left_failed(tmp_path: Path) -> None:
+    # What the version before this one left for such a message: a failed row
+    # with no destination id (and an incomplete copy it knew nothing about).
+    from migrator.state.db import save_cursor, upsert_item
+
+    init_db(tmp_path / "state.db")
+    with session_scope() as s:
+        upsert_item(
+            s, "a@old.com", "mail", "m1", status="failed",
+            last_error="Client error '405 Method Not Allowed' for url '.../createUploadSession'",
+        )
+        save_cursor(s, "a@old.com", "mail", "hist-40")
+
+    gc = _gcc_high()
+    _run(tmp_path, [_attached("m1")], gc, mode="delta", fresh_db=False, cursor="hist-50")
+    assert _item_statuses() == {"m1": ("done", "dest-1")}
+    assert _notes() == {"m1": _NOTE.format("m1")}  # the old error is replaced by what is missing
+    assert len(gc.posts) == 1 and gc.deletes == []
+    with session_scope() as s:
+        assert get_cursor(s, "a@old.com", "mail") == "hist-50"  # nothing failed: it advances
+
+
+def test_fail_policy_leaves_the_message_unmigrated_and_the_mailbox_untouched(
+    tmp_path: Path,
+) -> None:
+    gc = _gcc_high()
+    _run(tmp_path, [_attached("m1"), _msg("m2")], gc, oversize="fail")
+    assert _item_statuses() == {"m1": ("failed", None), "m2": ("done", "dest-1")}
+    assert len(gc.posts) == 1 and gc.deletes == []  # nothing was created for m1
+    error = _notes()["m1"] or ""
+    assert "plan.pdf" in error and "oversize_attachments" in error
+
+
+def test_a_failed_attachment_leaves_no_copy_behind_and_the_retry_makes_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("migrator.microsoft.mail._MAX_INLINE_ATTACH_TOTAL", 4)
+    gc = _DestGC(fail_posts={2})  # the create works, the attachment does not
+    _run(tmp_path, [_attached("m1", size=10)], gc)
+    assert _item_statuses() == {"m1": ("failed", None)}
+    assert gc.deletes == ["/users/ms-uid/messages/dest-1"]
+
+    _run(tmp_path, [_attached("m1", size=10)], gc, fresh_db=False)
+    assert _item_statuses() == {"m1": ("done", "dest-3")}
+    assert gc.deletes == ["/users/ms-uid/messages/dest-1"]  # one copy made, one copy there
+
+
+def test_an_incomplete_copy_that_could_not_be_removed_is_never_doubled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("migrator.microsoft.mail._MAX_INLINE_ATTACH_TOTAL", 4)
+    gc = _DestGC(fail_posts={2})
+    gc.fail_deletes = True  # the attachment failed and so does the cleanup: an outage
+    _run(tmp_path, [_attached("m1", size=10)], gc)
+    assert _item_statuses() == {"m1": ("failed", "dest-1")}  # the copy that is still there
+    assert "could not be removed" in (_notes()["m1"] or "")
+
+    # Still unreachable: nothing new is created next to it.
+    _run(tmp_path, [_attached("m1", size=10)], gc, fresh_db=False)
+    assert gc.post_count == 2 and _item_statuses() == {"m1": ("failed", "dest-1")}
+
+    # Reachable again: the leftover goes first, then exactly one complete copy.
+    gc.fail_deletes = False
+    _run(tmp_path, [_attached("m1", size=10)], gc, fresh_db=False)
+    assert gc.deletes == ["/users/ms-uid/messages/dest-1"]
+    assert _item_statuses() == {"m1": ("done", "dest-3")}
+    assert _notes() == {"m1": None}
+
+
+def test_a_source_read_error_keeps_the_record_of_an_incomplete_copy(tmp_path: Path) -> None:
+    from migrator.state.db import upsert_item
+
+    init_db(tmp_path / "state.db")
+    with session_scope() as s:
+        upsert_item(s, "a@old.com", "mail", "m1", status="failed", dest_id="left-1")
+    unreadable = SourceMessage(
+        source_id="m1", raw_mime=b"", folder_paths=["Inbox"], fetch_error="503 from source"
+    )
+    gc = _DestGC()
+    _run(tmp_path, [unreadable], gc, fresh_db=False)
+    assert _item_statuses() == {"m1": ("failed", "left-1")}
+    assert gc.posts == [] and gc.deletes == []
+
+
+def test_replaying_state_keeps_the_record_of_what_was_left_out(tmp_path: Path) -> None:
+    gc = _gcc_high()
+    _run(tmp_path, [_attached("m1", unread=True)], gc)
+    _run(tmp_path, [_attached("m1")], gc, mode="delta", fresh_db=False)  # read since
+    assert _patch_bodies(gc) == {"dest-1": {"isRead": True}}
+    assert _notes() == {"m1": _NOTE.format("m1")}
+
+
+def test_oversize_attachments_takes_the_two_policies_only() -> None:
+    from pydantic import ValidationError
+
+    assert _config().workloads.mail.oversize_attachments == "placeholder"
+    assert _config(oversize="fail").workloads.mail.oversize_attachments == "fail"
+    with pytest.raises(ValidationError):
+        _config(oversize="drop")

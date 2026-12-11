@@ -98,7 +98,27 @@ def test_clean_run_still_reports_items_left_failed_by_earlier_runs(
     _exit_if_failures(0, _utc_now_naive())  # this run was clean: no exit
     out = " ".join(capsys.readouterr().out.split())
     assert "1 item(s) from earlier runs are still marked failed" in out
-    assert "A delta does not retry them" in out
+    assert "A delta retries only the ones it lists again" in out
+
+
+def test_a_run_says_how_many_migrated_messages_are_missing_an_attachment(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from migrator.cli import _exit_if_failures, _utc_now_naive
+    from migrator.state.db import session_scope, upsert_item
+
+    Orchestrator(_config(tmp_path))  # initialises the state DB
+    with session_scope() as s:
+        upsert_item(s, "alice@src", "mail", "m1", dest_id="d1", status="done")
+        upsert_item(
+            s, "bob@src", "mail", "m2", dest_id="d2", status="done",
+            last_error="attachment(s) over 3 MB left out: plan.pdf (7.5 MB)",
+        )
+
+    _exit_if_failures(0, _utc_now_naive())  # migrated, so not a failure: no exit
+    out = " ".join(capsys.readouterr().out.split())
+    assert "1 migrated message(s) are missing an attachment over 3 MB" in out
+    assert "migrator validate" in out
 
 
 @pytest.mark.parametrize(

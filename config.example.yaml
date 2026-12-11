@@ -175,6 +175,12 @@ workloads:
     # migrated. The delta then lists the whole mailbox (headers only) rather
     # than just recent mail. Folder moves and deletions are not replayed.
     replay_read_state: true
+    # GCC High and DoD destinations only. Microsoft Graph cannot add an
+    # attachment over 3 MB to a message in those clouds. "placeholder"
+    # migrates the message with a short text file in the attachment's place
+    # (file name and size) and lists it in the `validate` report; "fail"
+    # leaves the whole message unmigrated, as a failed item.
+    oversize_attachments: placeholder
 
 # -- RATE LIMITS --------------------------------------------------------------
 # Token buckets shared by all threads. Lower these if either side throttles.

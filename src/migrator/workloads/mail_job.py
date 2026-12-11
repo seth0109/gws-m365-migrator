@@ -8,6 +8,9 @@ import httpx
 from ..connectors.base import SourceMessage, parse_mail_state
 from ..context import JobContext
 from ..microsoft.mail import (
+    IncompleteImport,
+    OmittedAttachment,
+    discard_message,
     ensure_mail_folder,
     import_message,
     patch_message_flags,
@@ -39,6 +42,7 @@ def run_mail(ctx: JobContext) -> None:
     ms_user_id: str = ms_user["id"]
 
     import_mode: str = ctx.config.workloads.mail.import_mode
+    oversize: str = ctx.config.workloads.mail.oversize_attachments
     folder_cache: dict[str, str] = {}  # folder_path → graph_folder_id
 
     def _get_folder(path: str) -> str:
@@ -61,11 +65,14 @@ def run_mail(ctx: JobContext) -> None:
             parent_id = fid
         return folder_cache[path]
 
-    def _import_into(folder_id: str, msg: SourceMessage) -> str:
+    def _import_into(
+        folder_id: str, msg: SourceMessage, omitted: list[OmittedAttachment] | None = None
+    ) -> str:
         dest = import_message(
             gc, ms_user_id, folder_id, msg.raw_mime,
             is_read=msg.is_read, is_flagged=msg.is_flagged,
             categories=msg.categories or None, mode=import_mode,
+            oversize=oversize, omitted=omitted,
         )
         if import_mode == "mime":
             # MIME creates can't carry flags; patch after the fact. A patch
@@ -88,7 +95,9 @@ def run_mail(ctx: JobContext) -> None:
     replay = ctx.mode == "delta" and ctx.config.workloads.mail.replay_read_state
     replayed = gone = 0
 
-    def _replay_state(msg: SourceMessage, dest_id: str, recorded: str | None) -> None:
+    def _replay_state(
+        msg: SourceMessage, dest_id: str, recorded: str | None, note: str | None
+    ) -> None:
         """Best-effort: never fails the item or holds the cursor."""
         nonlocal replayed, gone
         changes: dict[str, Any] = {
@@ -126,9 +135,11 @@ def run_mail(ctx: JobContext) -> None:
             upsert_item(
                 s, user.source_id, "mail", msg.source_id,
                 source_hash=msg.state_hash, dest_id=dest_id, status="done",
+                last_error=note,  # what the copy is missing stays on record
             )
 
     failures = 0
+    incomplete = left_out = 0  # messages imported without an attachment; attachments
     for msg in ctx.track(ctx.source.iter_messages(user, since), "mail"):
         with session_scope() as s:
             state = get_item_state(s, user.source_id, "mail", msg.source_id)
@@ -137,8 +148,12 @@ def run_mail(ctx: JobContext) -> None:
                 replay and msg.state_hash and state.dest_id
                 and state.source_hash != msg.state_hash
             ):
-                _replay_state(msg, state.dest_id, state.source_hash)
+                _replay_state(msg, state.dest_id, state.source_hash, state.last_error)
             continue
+        # Not migrated yet, or failed in an earlier pass: every pass that lists
+        # the message tries it again. A destination id on a failed row is an
+        # incomplete copy that an earlier attempt created and could not remove.
+        leftover = state.dest_id if state is not None else None
 
         if msg.load_mime is not None and not msg.fetch_error:
             # Lazy body: read from the source only now that the message is known
@@ -162,19 +177,29 @@ def run_mail(ctx: JobContext) -> None:
             with session_scope() as s:
                 upsert_item(
                     s, user.source_id, "mail", msg.source_id,
-                    status="failed", last_error=msg.fetch_error,
+                    status="failed", dest_id=leftover, last_error=msg.fetch_error,
                 )
             continue
 
         folder_paths = msg.folder_paths or ["Inbox"]
+        omitted: list[OmittedAttachment] = []
         try:
-            dest_id = _import_into(_get_folder(folder_paths[0]), msg)
+            if leftover:
+                # Removed before the import, never after: if it cannot be
+                # removed the item fails again and the mailbox stays at one
+                # copy, rather than gaining a second.
+                discard_message(gc, ms_user_id, leftover)
+                leftover = None
+            dest_id = _import_into(_get_folder(folder_paths[0]), msg, omitted)
         except Exception as exc:
             failures += 1
+            if isinstance(exc, IncompleteImport):
+                leftover = exc.dest_id
             log.error("Failed message %s: %s", msg.source_id, exc)
             with session_scope() as s:
                 upsert_item(
-                    s, user.source_id, "mail", msg.source_id, status="failed", last_error=str(exc)
+                    s, user.source_id, "mail", msg.source_id,
+                    status="failed", dest_id=leftover, last_error=str(exc),
                 )
             continue
 
@@ -188,6 +213,15 @@ def run_mail(ctx: JobContext) -> None:
                 # Message-ID.
                 source_hash=msg.state_hash or msg.dedup_hash or None,
                 dest_id=dest_id, status="done",
+                # Done, and it stays done — but not whole: say what is missing.
+                last_error=_left_out(msg, omitted),
+            )
+        if omitted:
+            incomplete += 1
+            left_out += len(omitted)
+            log.warning(
+                "Message %s imported without %s",
+                msg.source_id, ", ".join(str(o) for o in omitted),
             )
 
         # Best-effort extra copies (multi_label_policy="duplicate"): the primary
@@ -209,7 +243,25 @@ def run_mail(ctx: JobContext) -> None:
             replayed, user.source_id, left_alone,
         )
 
+    if incomplete:
+        log.warning(
+            "%d message(s) for %s were imported without %d attachment(s) over 3 MB: the "
+            "destination cloud has no way to take them through Graph. Each has a short "
+            "text file in its place, and `migrator validate` lists them "
+            "(workloads.mail.oversize_attachments: fail leaves such messages unmigrated "
+            "instead).",
+            incomplete, user.source_id, left_out,
+        )
+
     advance_cursor(ctx, "mail", failures, "message(s)")
+
+
+def _left_out(msg: SourceMessage, omitted: list[OmittedAttachment]) -> str | None:
+    """The note recorded on a migrated message that is missing attachments."""
+    if not omitted:
+        return None
+    note = "attachment(s) over 3 MB left out: " + ", ".join(str(o) for o in omitted)
+    return f"{note} | subject: {msg.subject}" if msg.subject else note
 
 
 def _whatif_mail(ctx: JobContext) -> None:

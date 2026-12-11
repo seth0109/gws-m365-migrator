@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from migrator.state.db import (
     count_failed_items_since,
+    count_items_left_incomplete,
     get_item_state,
     init_db,
     save_cursor,
@@ -87,3 +88,17 @@ def test_get_item_state_round_trips(tmp_path: Path) -> None:
         state = get_item_state(s, "u", "contacts", "c1")
     assert state is not None
     assert (state.status, state.dest_id, state.source_hash) == ("done", "d1", "h1")
+    assert state.last_error is None
+
+
+def test_items_left_incomplete_are_migrated_mail_with_a_note(tmp_path: Path) -> None:
+    init_db(tmp_path / "s.db")
+    with session_scope() as s:
+        upsert_item(s, "u", "mail", "m1", dest_id="d1", status="done")
+        upsert_item(s, "u", "mail", "m2", dest_id="d2", status="done", last_error="left out: a.pdf")
+        upsert_item(s, "u", "mail", "m3", status="failed", last_error="boom")  # not migrated
+        upsert_item(s, "u", "files", "f1", dest_id="d4", status="done", last_error="other")
+    with session_scope() as s:
+        assert count_items_left_incomplete(s) == 1
+        state = get_item_state(s, "u", "mail", "m2")
+    assert state is not None and state.last_error == "left out: a.pdf"

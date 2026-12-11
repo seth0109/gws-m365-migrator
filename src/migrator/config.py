@@ -253,6 +253,13 @@ class MailWorkloadConfig(WorkloadConfig):
     # The delta then lists the whole mailbox (metadata only) instead of just
     # recent mail. Folder moves and deletions are not replayed.
     replay_read_state: bool = True
+    # An attachment over 3 MB needs an upload session, which Graph does not
+    # have in the US Government clouds (gcc_high, dod): there it cannot be put
+    # on a message at all. "placeholder" (default) migrates the message with
+    # a short text file in the attachment's place, naming the file and its
+    # size, and records what was left out; "fail" leaves the whole message
+    # unmigrated (a failed item). No effect in the other clouds.
+    oversize_attachments: Literal["placeholder", "fail"] = "placeholder"
 
 
 class WorkloadsConfig(BaseModel):

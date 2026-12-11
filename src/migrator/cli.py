@@ -15,7 +15,7 @@ from .connectors.factory import source_capabilities
 from .microsoft.accounts import AccountNotReady, resolve_account
 from .microsoft.graph_client import GraphClient
 from .orchestrator import JobFn, Orchestrator
-from .state.db import count_failed_items_since, session_scope
+from .state.db import count_failed_items_since, count_items_left_incomplete, session_scope
 
 app = typer.Typer(help="Multi-source → Microsoft 365 migration tool", no_args_is_help=True)
 console = Console()
@@ -113,6 +113,15 @@ def _exit_if_failures(failed_users: int, since: datetime) -> None:
     with session_scope() as s:
         failed_items = count_failed_items_since(s, since)
         outstanding = count_failed_items_since(s, datetime(1970, 1, 1))
+        incomplete = count_items_left_incomplete(s)
+    if incomplete:
+        # Not a failure (the messages are migrated, and it is the configured
+        # answer to what the cloud cannot take), but not nothing either.
+        console.print(
+            f"[yellow]{incomplete} migrated message(s) are missing an attachment over "
+            "3 MB, which the destination cloud cannot take (all users, all runs). Each "
+            "has a text file in its place; `migrator validate` lists them."
+        )
     if failed_users or failed_items:
         console.print(
             f"[red]Run finished with failures: {failed_users} user run(s), "
@@ -120,12 +129,15 @@ def _exit_if_failures(failed_users: int, since: datetime) -> None:
         )
         raise typer.Exit(1)
     if outstanding:
-        # A clean delta does not revisit items that failed in an earlier pass and
-        # now sit behind the cursor; say so rather than let exit 0 imply "all done".
+        # A delta retries a failed item only if it lists it again. One that
+        # lists everything does (Microsoft 365 mail with replay_read_state); the
+        # rest list what changed since the cursor, and an item that failed in an
+        # earlier pass sits behind it. Say so rather than let exit 0 imply "all done".
         console.print(
             f"[yellow]{outstanding} item(s) from earlier runs are still marked failed "
-            "(all users). A delta does not retry them — re-run the full workload command "
-            "for those users; `migrator validate` shows where they are."
+            "(all users). A delta retries only the ones it lists again — re-run the "
+            "full workload command for those users; `migrator validate` shows where "
+            "they are."
         )
 
 
