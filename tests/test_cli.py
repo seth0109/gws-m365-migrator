@@ -101,6 +101,30 @@ def test_clean_run_still_reports_items_left_failed_by_earlier_runs(
     assert "A delta does not retry them" in out
 
 
+@pytest.mark.parametrize(
+    "command", ["run-all", "delta", "mail", "record-accounts", "validate", "smoke-test"]
+)
+def test_a_config_file_that_is_not_there_is_one_line_and_nothing_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from migrator.cli import app
+
+    # Run from another folder than the one the config and the state are in.
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(
+        app, [command, "--config", "config-rest.yaml"], env={"COLUMNS": "400"}
+    )
+    out = " ".join(result.output.split())
+
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)  # no traceback
+    assert f"Cannot read the config file {tmp_path / 'config-rest.yaml'}" in out
+    assert "No such file or directory. Nothing was run." in out
+    assert f"the working directory, which is {tmp_path}" in out
+    assert list(tmp_path.iterdir()) == []  # no state database or log was started here
+
+
 def test_run_workload_honours_explicit_empty_user_list(tmp_path: Path) -> None:
     orch = Orchestrator(_config(tmp_path))
     ran: list[str] = []

@@ -36,8 +36,27 @@ def _setup_logging(level: str, log_file: Path | None) -> None:
     logging.basicConfig(level=level, handlers=handlers, format="%(message)s", datefmt="[%X]")
 
 
+def _load_config(config_path: Path) -> Config:
+    """`load_config`, with a file that cannot be opened reported in one line: it
+    is a slip (another folder, another file name), not a crash to dump a stack for."""
+    try:
+        return load_config(config_path)
+    except OSError as exc:
+        from rich.markup import escape
+
+        console.print(
+            f"[red]Cannot read the config file {escape(str(config_path.resolve()))}: "
+            f"{escape(exc.strerror or str(exc))}. Nothing was run. A relative --config, and "
+            "the relative paths inside the config (state_db, the key files, the log), are "
+            f"looked up from the working directory, which is {escape(str(Path.cwd()))}: run "
+            "the command from the folder the earlier runs used, so that it finds their "
+            "state database."
+        )
+        raise typer.Exit(1) from None
+
+
 def _build_orchestrator(config_path: Path) -> Orchestrator:
-    cfg = load_config(config_path)
+    cfg = _load_config(config_path)
     _setup_logging(cfg.log_level, cfg.log_file)
     return Orchestrator(cfg)
 
@@ -293,6 +312,8 @@ def record_accounts(
     run it again after editing the config to check every account is still tied
     to its earlier migration.
     """
+    from rich.markup import escape
+
     orch = _build_orchestrator(config)
     cfg = orch.config
     result = orch.record_accounts(_filter_users(cfg, user))
@@ -305,14 +326,38 @@ def record_accounts(
             "source account is not recognised on its own: tie it to its earlier name with "
             "users[].previous_source_id."
         )
-    if result.without_state:
-        names = ", ".join(result.without_state[:5])
-        more = ", ..." if len(result.without_state) > 5 else ""
+    # Two different findings, and only one of them is fixed in the config.
+    earlier = {u.source_id: u.previous_source_id for u in cfg.users}
+    untied = [name for name in result.without_state if not earlier.get(name)]
+    not_found = [name for name in result.without_state if earlier.get(name)]
+    if untied:
         console.print(
-            f"[yellow]{len(result.without_state)} of them have nothing migrated under their "
-            f"source_id ({names}{more}). That is expected before an account's first pass. "
-            "After a rename it means the account is not tied to its earlier migration: set "
-            "users[].previous_source_id before running a delta."
+            f"[yellow]{len(untied)} of them have nothing migrated under their source_id and "
+            "name no previous_source_id:"
+        )
+        for name in untied:
+            console.print(f"  {escape(name)}", highlight=False)
+        console.print(
+            "[yellow]That is expected before an account's first pass. After a rename it means "
+            "the account is not tied to its earlier migration: set users[].previous_source_id "
+            "before running a delta."
+        )
+    if not_found:
+        console.print(
+            f"[yellow]{len(not_found)} of them have nothing migrated under their source_id or "
+            f"under their previous_source_id in {escape(str(cfg.state_db.resolve()))}:"
+        )
+        for name in not_found:
+            console.print(
+                f"  {escape(name)} (previous_source_id: {escape(str(earlier[name]))})",
+                highlight=False,
+            )
+        console.print(
+            "[yellow]The link is in the config; it is the state that is missing. Either these "
+            "accounts were never migrated, or they were migrated with another state database "
+            "or under another source_id. A delta is refused for them. Run a full pass for one "
+            "only if nothing of it is at the destination yet: a full pass over an account that "
+            "was migrated imports everything a second time."
         )
     if result.failed:
         console.print(
@@ -540,7 +585,7 @@ def validate(
     """Generate a validation report: source vs destination counts."""
     from .reporting import generate_report
 
-    cfg = load_config(config)
+    cfg = _load_config(config)
     _setup_logging(cfg.log_level, cfg.log_file)
     generate_report(cfg, output)
     console.print(f"[green]Report written to {output}")
@@ -552,7 +597,7 @@ def smoke_test(
 ) -> None:
     """Phase 0 smoke test: probe the configured source, then create+delete a test
     folder in the destination mailbox."""
-    cfg = load_config(config)
+    cfg = _load_config(config)
     _setup_logging(cfg.log_level, cfg.log_file)
 
     if not cfg.users:

@@ -582,8 +582,45 @@ def test_the_command_says_when_the_source_has_no_ids_and_who_has_no_state(
     )
     assert code == 0
     assert "A 'imap' source has no directory id to record" in out
-    assert "1 of them have nothing migrated under their source_id (alice@new.example)" in out
+    assert (
+        "1 of them have nothing migrated under their source_id and name no "
+        "previous_source_id: alice@new.example That is expected before an account's first pass."
+    ) in out
+    assert "set users[].previous_source_id before running a delta" in out
     assert _links() == {("alice@new.example", None, "dst-alice")}  # the destination's is kept
+
+
+def test_the_command_tells_a_missing_link_from_a_link_to_state_that_is_not_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Eight renamed accounts, all linked in the config; this state database only
+    # ever saw the first of them.
+    old = [f"user{i}@contoso.com" for i in range(8)]
+    new = [f"user{i}@contoso-old.onmicrosoft.com" for i in range(8)]
+    _migrated_by_an_earlier_version(tmp_path, old[0], "m1")
+    src = _Directory({name: f"src-{i}" for i, name in enumerate(new)})
+    dst = _Directory({name: f"dst-{i}" for i, name in enumerate(old)})
+    _route(monkeypatch, src, dst)
+    users = [
+        {"source_id": n, "dest_id": o, "previous_source_id": o}
+        for n, o in zip(new, old, strict=True)
+    ]
+
+    code, out = _record_accounts_cli(tmp_path, users, _M365)
+
+    assert code == 0 and "Recorded the account ids of 8 of 8 user(s)." in out
+    assert (
+        "7 of them have nothing migrated under their source_id or under their "
+        "previous_source_id in"
+    ) in out
+    assert str(tmp_path / "state.db") in out  # which database was looked in
+    for n, o in list(zip(new, old, strict=True))[1:]:  # every one of them, with its link
+        assert f"{n} (previous_source_id: {o})" in out
+    assert new[0] + " (previous" not in out  # the one that was tied is not listed
+    # The link is there, so the advice is not to set it.
+    assert "it is the state that is missing" in out
+    assert "set users[].previous_source_id" not in out
+    assert _filed_under() == {new[0]: 3}
 
 
 # ── the config ───────────────────────────────────────────────────────────────

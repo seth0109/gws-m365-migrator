@@ -186,7 +186,7 @@ When the domain moves from the source tenant to the destination, every account g
    ```
 
    In a mapping CSV it is a `previous_source_id` column (leave the cell blank for an account that was not renamed).
-3. **Check the links: `migrator record-accounts` again.** With the new names in the config it ties each renamed account to its earlier state, exactly as the delta would, and lists the accounts that have nothing migrated under their `source_id`. After a cutover that list should be empty: an account on it is one the delta would refuse, and it needs a `previous_source_id`.
+3. **Check the links: `migrator record-accounts` again.** With the new names in the config it ties each renamed account to its earlier state, exactly as the delta would, and lists the accounts that have nothing migrated under their `source_id`. After a cutover that list should be empty: an account on it is one the delta would refuse. It is listed in one of two ways. With no `previous_source_id`, it needs one. With one, the link is fine and it is the state that is missing: the state database the command used (it prints the path) has nothing under either name, so the account was never migrated, or was migrated with another state database or under another `source_id`. Find out which before running a full pass for it, because a full pass over an account that was migrated imports everything again.
 4. **Run `migrator delta`.** It carries on from the earlier cursors. Whichever command runs first after the edit logs `… is the account migrated as …` once per renamed user; after that the state is simply filed under the new name. Leave `previous_source_id` in the config.
 
 What to know:
