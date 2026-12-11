@@ -31,23 +31,35 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
 
 ## Recently completed (2026-12-11 invitation count)
 
-- **`migrator whatif-invites`: how many emails a calendar pass would send,
-  and how many of them are external.** Reads the source calendars the way
-  the calendar job does (whatif mode: nothing is sent, the destination is
-  not contacted, `workloads.calendar.enabled` is ignored) and counts one
-  email per attendee of every event the job would create with attendees,
-  at the remapped address, without the mailbox owner. Internal = a mapped
-  account or a domain a mapping names (`--internal-domain` adds others;
-  the tenant's verified domains are not read). Prints totals, a per-user
-  table and the external domains, and writes one row per event to
-  `invites_manifest.csv`. For a Google source the updates / cancellations
-  of single occurrences the pass would PATCH / DELETE on a series are
-  counted separately as upper bounds. Not covered: it does not say which
-  events the migrated user organised or which are in the past (the split
-  the open invitations item below needs: neither connector carries the
-  organizer on `SourceEvent` yet), and it counts events an earlier pass
-  already migrated. **Unverified against a live tenant:** the numbers have
-  not been compared with what a real pass sent.
+- **`migrator whatif-invites`: how many invitation emails would be sent,
+  by whom, and how many of them are external.** Reads the source calendars
+  the way the calendar job does (whatif mode: nothing is sent, the
+  destination is not contacted, `workloads.calendar.enabled` is ignored).
+  By default it counts only upcoming meetings the migrated user organises:
+  one email per attendee, at the remapped address, without the mailbox
+  owner. `--after <date>` measures "upcoming" from another moment;
+  `--all-events` counts what the calendar job sends as it is today (every
+  event it creates with attendees), and that figure is printed next to the
+  default one either way, since **the calendar job itself does not make
+  this selection** (open item below). Internal = a mapped account or a
+  domain a mapping names (`--internal-domain` adds others; the tenant's
+  verified domains are not read). Prints totals, the events left out and
+  why, a per-sender table and the external domains, and saves one row per
+  email to `invites_manifest.csv`: sender and recipient, each with its
+  source and its destination address. For a Google source the updates /
+  cancellations of upcoming single occurrences the pass would PATCH /
+  DELETE on a series are counted separately as upper bounds.
+  The connectors now say whether the user organised an event
+  (`SourceEvent.is_organizer`): Google from `organizer.self` on the primary
+  calendar and from `creator.email` on any other; Microsoft 365 from
+  `isOrganizer`, except in a calendar another person shared with the user
+  (`CalendarRef.shared`, from the calendar's `owner`). Limits: a series
+  limited to a number of occurrences is not expanded, so one that ended
+  recently can still be counted; events an earlier pass already migrated
+  are counted; a Google user is recognised as a creator by `source_id`
+  only, not by an alias. **Unverified against a live tenant:** the numbers
+  have not been compared with what a real pass sent, and the organizer
+  rules rest on the Google and Graph reference pages.
 
 ## Recently completed (2026-12-11 attachments over 3 MB in GCC High, incomplete imports)
 
@@ -388,10 +400,27 @@ Found on a live commercial → GCC High cutover.
   delete of the copy (by the user, or by a delta's PATCH / DELETE) notifies
   the attendees again. Until this is changed, set
   `workloads.calendar.enabled: false` for post-cutover runs; `migrator
-  whatif-invites` counts what a pass would send (see Recently completed).
+  whatif-invites --all-events` counts what a pass would send (see Recently
+  completed).
   **Change adds (design not settled):** migrate events as appointments
   without attendees (names kept in the body) by default, optionally keeping
-  attendees only on upcoming meetings the migrated user organised.
+  attendees only on upcoming meetings the migrated user organised. That
+  subset is what `whatif-invites` counts by default, and `is_organizer` is
+  on `SourceEvent` for it; `calendar_job` does not use either yet.
+
+- **Calendars other people shared with a user are migrated as that user's
+  own.** `list_calendars` returns every calendar on the user's list. With
+  Google that includes colleagues' calendars the user subscribed to, and
+  holiday and resource calendars (only the contacts calendar is skipped);
+  with Microsoft 365, by the calendar resource page, the ones shared with
+  them (`owner` is the person who shared it). `calendar_job` recreates each
+  as a calendar in the user's new mailbox, events and attendees included, so
+  a colleague's meetings are created, and invitations sent, once more for
+  every subscriber. Found while adding the organizer to `whatif-invites`:
+  its default count leaves these events out, `--all-events` includes them.
+  Not verified against a live tenant. **Change adds:** skip calendars the
+  user does not own (Google `accessRole` other than `owner`, Graph `owner`
+  other than the user), or migrate them only on request.
 
 - **`cleanup-incomplete` and `dedupe`: what they do not reach.** (a) An
   import that failed on a timeout logged no URL, and the failed extra folder
@@ -609,6 +638,12 @@ Found on a live commercial → GCC High cutover.
   tokens at 0, so N waiters on an empty bucket sleep the same duration and
   fire simultaneously, exceeding the configured rate.
   **Change adds:** allow token debt so waiters serialize.
+
+- **`whatif_manifest.csv` cells can start a spreadsheet formula.** Subjects
+  and file names are written as they are, and one that begins with `=`, `+`,
+  `-` or `@` is evaluated when the CSV is opened in Excel.
+  `invites_manifest.csv` puts an apostrophe before such a cell
+  (`invites._cell`). **Change adds:** the same in `ManifestWriter`.
 
 - **Whatif is not fully read-only on state.** M365 `inventory_files` stamps the
   live files delta cursor (via `iter_files`), and whatif runs write `JobRun`

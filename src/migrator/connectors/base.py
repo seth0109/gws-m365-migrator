@@ -115,6 +115,11 @@ class SourceContact:
 class CalendarRef:
     cal_id: str
     name: str
+    # The user's own main calendar (Google "primary").
+    primary: bool = False
+    # A calendar another person shared with this user: the events in it are
+    # that person's, whatever a per-event organizer flag says.
+    shared: bool = False
 
 
 @dataclass
@@ -134,6 +139,12 @@ class SourceEvent:
     subject: str = ""
     modified_time: str = ""
     notes: str = ""
+    # Whether the user whose calendar is being read organised this event, as
+    # opposed to being invited to it or seeing it in a calendar shared with
+    # them; None when the source does not say (a cancelled-occurrence stub).
+    # Inventory only: whatever is created at the destination gets the mailbox
+    # owner as its organizer.
+    is_organizer: bool | None = None
 
 
 @dataclass

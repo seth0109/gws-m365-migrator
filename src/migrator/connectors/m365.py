@@ -85,6 +85,13 @@ def _whitelist(src: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
     return {k: src[k] for k in keys if k in src and src[k] is not None}
 
 
+def _owner(calendar: dict[str, Any]) -> str:
+    """Lower-cased address of a calendar's `owner`, or "" when Graph gives none."""
+    owner = calendar.get("owner")
+    address = owner.get("address") if isinstance(owner, dict) else None
+    return address.strip().lower() if isinstance(address, str) else ""
+
+
 def _drive_key(drive_root: str) -> str:
     """Rate-limiter key for a drive prefix: the user id of "users/<id>/drive" or
     the drive id of "drives/<id>" — the same key _iter_drive uses, so reads and
@@ -433,9 +440,18 @@ class M365Source(BaseSource):
     # -- calendar ----------------------------------------------------------- #
     def list_calendars(self, user: UserMapping) -> list[CalendarRef]:
         uid = self._uid(user)
+        calendars = list(self._paginate(f"/users/{uid}/calendars?$top=100", user_key=uid))
+        # A calendar's `owner` is the user for one they created and the sharer
+        # for one shared with them; the default calendar is always their own.
+        mine = next((_owner(c) for c in calendars if c.get("isDefaultCalendar")), "")
         return [
-            CalendarRef(cal_id=c["id"], name=c.get("name", c["id"]))
-            for c in self._paginate(f"/users/{uid}/calendars?$top=100", user_key=uid)
+            CalendarRef(
+                cal_id=c["id"],
+                name=c.get("name", c["id"]),
+                primary=bool(c.get("isDefaultCalendar")),
+                shared=bool(mine and _owner(c) and _owner(c) != mine),
+            )
+            for c in calendars
         ]
 
     def iter_events(
@@ -448,6 +464,9 @@ class M365Source(BaseSource):
         self._set_expected(f"calendar:{cal.cal_id}", self._count(uid, [events], flt))
         for e in self._paginate(f"{events}?$top=50{flt}", user_key=uid):
             cancelled = e.get("isCancelled", False)
+            # `isOrganizer` is about the calendar's owner, so in a calendar that
+            # was shared with this user it describes the person who shared it.
+            organizer = e.get("isOrganizer")
             yield SourceEvent(
                 source_id=e["id"],
                 graph_body={} if cancelled else _whitelist(e, _EVENT_FIELDS),
@@ -456,4 +475,7 @@ class M365Source(BaseSource):
                 subject=e.get("subject", "(No title)"),
                 modified_time=e.get("lastModifiedDateTime", ""),
                 notes="recurring" if e.get("recurrence") else "",
+                is_organizer=(
+                    organizer and not cal.shared if isinstance(organizer, bool) else None
+                ),
             )

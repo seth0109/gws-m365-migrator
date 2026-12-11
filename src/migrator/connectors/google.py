@@ -323,7 +323,10 @@ class GoogleWorkspaceSource(BaseSource):
             cal_id = gcal["id"]
             if cal_id == "contacts@group.v.calendar.google.com":
                 continue
-            out.append(CalendarRef(cal_id=cal_id, name=gcal.get("summary", cal_id)))
+            out.append(CalendarRef(
+                cal_id=cal_id, name=gcal.get("summary", cal_id),
+                primary=bool(gcal.get("primary")),
+            ))
         return out
 
     def iter_events(
@@ -361,6 +364,7 @@ class GoogleWorkspaceSource(BaseSource):
                 subject=event.get("summary", "(No title)"),
                 modified_time=modified,
                 notes=note,
+                is_organizer=_organized_by(event, user.source_id, cal.primary),
             )
 
 
@@ -408,6 +412,28 @@ def _map_contact(c: dict[str, Any]) -> dict[str, Any]:
         }
 
     return body
+
+
+def _organized_by(event: dict[str, Any], user_email: str, primary: bool) -> bool | None:
+    """Whether `user_email` organised this event, read off the copy in one of
+    their calendars; None for a stub that names no organizer (a cancelled
+    occurrence carries only its id and original start).
+
+    `organizer.self` says the event belongs to the calendar it was listed from
+    rather than being an invitation from elsewhere. On the user's primary
+    calendar that is the user. On any other calendar the organizer is the
+    calendar itself (a team calendar, a colleague's shared one), so the user
+    organised only what they created there."""
+    organizer = event.get("organizer")
+    if not isinstance(organizer, dict):
+        return None
+    if not organizer.get("self"):
+        return False
+    if primary:
+        return True
+    creator = event.get("creator")
+    created_by = creator.get("email", "") if isinstance(creator, dict) else ""
+    return bool(created_by) and created_by.lower() == user_email.lower()
 
 
 def _map_event(event: dict[str, Any]) -> dict[str, Any]:

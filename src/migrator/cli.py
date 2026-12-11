@@ -320,7 +320,10 @@ def whatif_invites(
     user: Annotated[str | None, _USER_OPT] = None,
     output: Annotated[
         Path,
-        typer.Option("--output", "-o", help="CSV of every event that would mail someone"),
+        typer.Option(
+            "--output", "-o",
+            help="CSV with one row per email: who would send it, to whom, for which event",
+        ),
     ] = Path("invites_manifest.csv"),
     internal_domain: Annotated[
         list[str] | None,
@@ -330,9 +333,26 @@ def whatif_invites(
             "(repeatable). Addresses in any other domain count as external.",
         ),
     ] = None,
+    after: Annotated[
+        datetime | None,
+        typer.Option(
+            "--after",
+            formats=["%Y-%m-%d", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"],
+            help="Count meetings from this moment (UTC) instead of from now, for example "
+            "the cutover date",
+        ),
+    ] = None,
+    all_events: Annotated[
+        bool,
+        typer.Option(
+            "--all-events",
+            help="Count every event the calendar workload creates with attendees: past "
+            "ones and ones other people organised as well",
+        ),
+    ] = False,
 ) -> None:
-    """Dry run: count the invitation emails a calendar pass would send, and how
-    many of them would go to external addresses.
+    """Dry run: count the invitation emails that upcoming meetings organised by
+    the migrated users would send, and how many of them go to external addresses.
 
     Reads the source calendars only. Nothing is sent, the destination is not
     contacted, and it runs whether or not the calendar workload is enabled.
@@ -342,12 +362,16 @@ def whatif_invites(
     orch = _build_orchestrator(config)
     cfg = orch.config
     _require_capability(cfg, "calendar")
-    report = orch.whatif_invites(_filter_users(cfg, user), internal_domain or (), output)
+    report = orch.whatif_invites(
+        _filter_users(cfg, user), internal_domain or (), output,
+        all_events=all_events, after=after,
+    )
 
     _print_invite_report(report)
     console.print(
-        f"Events that would mail someone are listed in {escape(str(output))} "
-        f"({report.total.events:,} row(s)).",
+        f"Saved to {escape(str(output))}: {report.total.emails:,} row(s), one per email, "
+        "with the sender and the recipient both as the source names them and as the "
+        "destination would.",
         highlight=False,
     )
     if report.failed_users:
@@ -363,33 +387,62 @@ def _print_invite_report(report: InviteReport) -> None:
     from rich.markup import escape
     from rich.table import Table
 
-    from .invites import CANCELLATION, INVITATION, UPDATE
+    from .invites import CANCELLATION, INVITATION, REASONS, UPDATE
 
     def numbers(c: InviteCounts) -> tuple[str, str, str, str]:
         return f"{c.events:,}", f"{c.emails:,}", f"{c.internal:,}", f"{c.external:,}"
 
-    def table(first_column: str) -> Table:
+    def table(*first_columns: str) -> Table:
         t = Table(box=box.SIMPLE_HEAD)
-        t.add_column(first_column)
+        for name in first_columns:
+            t.add_column(name)
         for name in ("Events", "Emails", "Internal", "External"):
             t.add_column(name, justify="right")
         return t
 
     sent = report.by_kind[INVITATION]
+    subject = (
+        "A calendar pass" if report.all_events
+        else "Upcoming meetings that the migrated users organise"
+    )
     console.print(
-        f"[bold]A calendar pass would send {sent.emails:,} invitation email(s), "
+        f"[bold]{subject} would send {sent.emails:,} invitation email(s), "
         f"{sent.external:,} of them to external addresses.",
         highlight=False,
     )
-    console.print(
+    read = (
         f"{report.events_read:,} event(s) read in the calendars of {len(report.by_user)} "
-        "user(s). One email is one attendee of one event; a meeting that is in several "
-        "migrated calendars is created, and sent, once for each of them.",
-        highlight=False,
+        "user(s). One email is one attendee of one event."
     )
+    if report.all_events:
+        console.print(
+            f"{read} A meeting that is in several migrated calendars is created, and sent, "
+            "once for each of them.",
+            highlight=False,
+        )
+    else:
+        console.print(
+            f"{read} Counted: meetings the user organises that start on or after "
+            f"{report.after:%Y-%m-%d %H:%M} UTC, and recurring ones that can still have an "
+            "occurrence then.",
+            highlight=False,
+        )
+        left_out = ", ".join(
+            f"{report.left_out[reason]:,} {reason}" for reason in REASONS if report.left_out[reason]
+        )
+        if left_out:
+            console.print(f"Not counted, of the events with attendees: {left_out}.",
+                          highlight=False)
+        console.print(
+            "[yellow]The calendar workload does not make this selection. As it is today it "
+            f"creates every event with its attendees, which would send "
+            f"{report.everything.emails:,} email(s), {report.everything.external:,} of them "
+            "external (--all-events lists those).",
+            highlight=False,
+        )
 
     kinds = table("What the pass does")
-    kinds.add_row("Creates an event with attendees: invitation", *numbers(sent))
+    kinds.add_row("Creates a meeting with attendees: invitation", *numbers(sent))
     later = report.by_kind[UPDATE].emails + report.by_kind[CANCELLATION].emails
     if later:
         kinds.add_row(
@@ -414,10 +467,12 @@ def _print_invite_report(report: InviteReport) -> None:
     busiest = sorted(report.by_user.items(), key=lambda kv: (-kv[1].emails, kv[0]))
     if len(busiest) > 1:
         users = table(
-            "User" if len(busiest) <= shown else f"User ({shown} of {len(busiest)}, most first)"
+            "Sender (source)" if len(busiest) <= shown
+            else f"Sender (source; {shown} of {len(busiest)}, most first)",
+            "Sends as (destination)",
         )
         for name, counts in busiest[:shown]:
-            users.add_row(escape(name), *numbers(counts))
+            users.add_row(escape(name), escape(report.senders.get(name, "")), *numbers(counts))
         console.print(users)
 
     if report.external_domains:

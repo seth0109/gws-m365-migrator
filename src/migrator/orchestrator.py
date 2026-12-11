@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import migrator as _pkg
@@ -242,20 +243,29 @@ class Orchestrator:
         users: list[UserMapping] | None = None,
         internal_domains: Iterable[str] = (),
         detail: Path | None = None,
+        all_events: bool = False,
+        after: datetime | None = None,
     ) -> InviteReport:
-        """Count the mail a calendar pass would cause: the invitation Exchange
-        sends to every attendee of every event created with attendees, and how
-        many of those addresses are outside the organisation.
+        """Count the invitation mail migrated calendars would cause: who would
+        send it, to whom, and how many of those addresses are outside the
+        organisation.
+
+        By default only upcoming meetings the migrated user organises are
+        counted (`after`: the moment "upcoming" is measured from, default now);
+        `all_events` counts what the calendar job does today, which is every
+        event it creates with attendees. See `invites.py`.
 
         A whatif run of the calendar listing with `InviteReport.collect` in
         place of the calendar job, so only the source is read and nothing is
         sent; it runs whether or not `workloads.calendar.enabled` is set, since
         deciding that is what the number is for. `internal_domains` adds to the
         domains the mappings name (see `invites.internal_domains`); `detail` is
-        an optional CSV of every event that would mail someone. Users whose
-        calendars could not be read are in `failed_users`: the counts are then
-        a lower bound."""
-        with InviteReport(self.config, internal_domains, detail) as report:
+        an optional CSV with one row per email. Users whose calendars could
+        not be read are in `failed_users`: the counts are then a lower bound."""
+        report = InviteReport(
+            self.config, internal_domains, detail, all_events=all_events, after=after
+        )
+        with report:
             report.failed_users = self.run_workload(
                 "calendar",
                 report.collect,
