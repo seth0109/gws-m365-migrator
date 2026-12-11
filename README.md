@@ -174,7 +174,7 @@ users:
 
 When the domain moves from the source tenant to the destination, every account gets a new sign-in name on both sides and `users[]` has to follow. Everything the tool knows about a mapping (what was migrated, where it went, where the next delta starts) is filed under its `source_id`, so a renamed source account has to be tied to its earlier name. Otherwise it looks like an account that was never migrated: a delta finds no cursor, and a full pass imports the whole mailbox a second time.
 
-1. **Before the cutover**, with the names as they were, run `migrator delta` once more. Besides bringing the destination up to date, with a Microsoft 365 source this records each account's directory object id, which a rename does not change. Copy `migration_state.db` somewhere safe.
+1. **Before the cutover**, with the names as they were, run `migrator record-accounts`. It looks up both accounts of every mapping and records their directory object ids, which a rename does not change, and it migrates nothing: no mailbox or file is read and nothing is written to either tenant. Any pass (a last `migrator delta`, say) records the same ids, so this command is for when you do not want to wait for one. It exits 1 if an account does not resolve. Then copy `migration_state.db` somewhere safe.
 2. **Cut over**, then edit `users[]`: the new `source_id`, the new `dest_id`, and `previous_source_id` set to the `source_id` the earlier passes ran with.
 
    ```yaml
@@ -185,12 +185,13 @@ When the domain moves from the source tenant to the destination, every account g
    ```
 
    In a mapping CSV it is a `previous_source_id` column (leave the cell blank for an account that was not renamed).
-3. **Run `migrator delta`.** For each renamed user the first run logs `… is the account migrated as …` and carries on from the earlier cursors; later runs have nothing left to re-file. Leave `previous_source_id` in the config.
+3. **Check the links: `migrator record-accounts` again.** With the new names in the config it ties each renamed account to its earlier state, exactly as the delta would, and lists the accounts that have nothing migrated under their `source_id`. After a cutover that list should be empty: an account on it is one the delta would refuse, and it needs a `previous_source_id`.
+4. **Run `migrator delta`.** It carries on from the earlier cursors. Whichever command runs first after the edit logs `… is the account migrated as …` once per renamed user; after that the state is simply filed under the new name. Leave `previous_source_id` in the config.
 
 What to know:
 
 - **`dest_id` needs no link.** Nothing is filed under it; edit it and run.
-- **Microsoft 365 source:** an account that step 1 saw is recognised by its object id even without `previous_source_id`. Set it anyway: it does not depend on step 1 having been run with this version of the tool, and it is the only link there is for a Google or IMAP source.
+- **Microsoft 365 source:** an account that step 1 saw is recognised by its object id even without `previous_source_id`. Set it anyway: it does not depend on step 1 having been run, and it is the only link there is for a Google or IMAP source (which have no object id to record; `record-accounts` says so).
 - **If the link is missing**, a delta is refused for that user (exit 1) with a message naming `previous_source_id`. Do not answer it with a full pass under the new name.
 - **If a full pass has already run under the new name**, the two cannot be merged: the user is skipped with one line saying so. Restore the copy of `migration_state.db` from step 1, or drop `previous_source_id` to carry on under the new name alone.
 - A new mapping from the same source account to a *different* destination account is treated as a new migration, not a rename.
@@ -274,6 +275,7 @@ Re-run the same command to retry failures. Finished messages are never re-import
 | `shared-drives [--delta]` | Google Shared Drives → auto-provisioned SharePoint sites (`google_workspace` only) |
 | `sharepoint [--delta]` | SharePoint document libraries tenant-to-tenant (`microsoft365` only) |
 | `delta` | Post-cutover sync using the cursors stored by the full pass |
+| `record-accounts` | Record each account's directory object id without migrating anything; see [Domain cutover](#domain-cutover-renamed-accounts) |
 | `validate [--output file.html]` | HTML report of done / failed / skipped counts per user and workload, from local state |
 
 Per-user commands take `--user/-u <source_id>`; `--user` that matches no configured user is an error. `migrator <command> --help` lists every option.

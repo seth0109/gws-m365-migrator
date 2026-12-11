@@ -4,6 +4,7 @@ import logging
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 
 import migrator as _pkg
 
@@ -27,13 +28,25 @@ from .microsoft.graph_client import GraphClient
 from .progress import RunProgress
 from .ratelimit import PerUserRateLimiter, registry
 from .state.accounts import adopt_earlier_state
-from .state.db import StateConflict, init_db, session_scope
+from .state.db import StateConflict, has_state, init_db, session_scope
 from .state.models import JobRun
 from .workloads.cursors import NoDeltaCursor
 
 log = logging.getLogger(__name__)
 
 JobFn = Callable[[JobContext], None]
+
+
+@dataclass
+class AccountsRecorded:
+    """What `Orchestrator.record_accounts` found, for the CLI to report."""
+
+    total: int
+    failed: int = 0  # an account that did not resolve, or state that could not be joined
+    with_source_id: int = 0  # mappings whose source account has a directory id
+    # Recorded, but nothing has been migrated under this source_id: an account
+    # not migrated yet — or, after a rename, one not tied to its earlier name.
+    without_state: list[str] = field(default_factory=list)
 
 
 class Orchestrator:
@@ -202,6 +215,55 @@ class Orchestrator:
                 count, len(target_users), workload_name, remedy,
             )
         return failed
+
+    def record_accounts(self, users: list[UserMapping] | None = None) -> AccountsRecorded:
+        """Resolve both accounts of each mapping and record their directory
+        object ids: what a run does before a user's job, without the job.
+
+        This is how the ids get recorded ahead of a domain cutover without
+        waiting for a delta pass. Run again after the config was edited to the
+        new names, it ties each renamed account to its earlier migration exactly
+        as the next run would (`adopt_earlier_state`) and says which accounts
+        are left with no state. It reads both tenants (`GET /users/{id}`) and
+        writes nothing but the state database."""
+        targets = self.config.users if users is None else users
+        configured = {u.source_id for u in self.config.users}
+        result = AccountsRecorded(total=len(targets))
+        not_ready: Counter[str] = Counter()  # what to fix -> accounts it applies to
+        with self._build_source() as source, self.dest_graph_client() as gc:
+            for user in targets:
+                try:
+                    source.check_account(user)
+                    dest_account = str(
+                        resolve_account(
+                            gc, user.dest_id, "dest_id", self.config.destination,
+                            sample_names=False,
+                        )["id"]
+                    )
+                    source_account = source.account_id(user)
+                    adopt_earlier_state(user, configured, source_account, dest_account)
+                except AccountNotReady as exc:
+                    result.failed += 1
+                    not_ready[exc.remedy] += 1
+                    log.error("Not recorded: %s — %s: %s", user.source_id, exc.side, exc.brief)
+                    continue
+                except StateConflict as exc:
+                    result.failed += 1
+                    log.error("Not recorded: %s: %s", user.source_id, exc)
+                    continue
+                if source_account:
+                    result.with_source_id += 1
+                with session_scope() as session:
+                    if not has_state(session, user.source_id):
+                        result.without_state.append(user.source_id)
+                log.info(
+                    "Recorded %s → %s (source account %s, destination account %s)",
+                    user.source_id, user.dest_id,
+                    source_account or "has no directory id", dest_account,
+                )
+        for remedy, count in not_ready.items():
+            log.error("%d of %d account(s) not recorded. %s", count, len(targets), remedy)
+        return result
 
     def _check_destination(self, gc: GraphClient, user: UserMapping, workload_name: str) -> str:
         """Raise AccountNotReady unless `user.dest_id` can take this workload;

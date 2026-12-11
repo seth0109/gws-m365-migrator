@@ -282,6 +282,45 @@ def whatif(
     console.print(f"[green]Whatif manifest written: {output} ({count} items)")
 
 
+@app.command("record-accounts")
+def record_accounts(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+) -> None:
+    """Record each account's directory object id, without migrating anything.
+
+    Run it before a domain cutover so renamed accounts are recognised afterwards;
+    run it again after editing the config to check every account is still tied
+    to its earlier migration.
+    """
+    orch = _build_orchestrator(config)
+    cfg = orch.config
+    result = orch.record_accounts(_filter_users(cfg, user))
+
+    recorded = result.total - result.failed
+    console.print(f"[green]Recorded the account ids of {recorded} of {result.total} user(s).")
+    if recorded and not result.with_source_id:
+        console.print(
+            f"[yellow]A '{cfg.source.type}' source has no directory id to record, so a renamed "
+            "source account is not recognised on its own: tie it to its earlier name with "
+            "users[].previous_source_id."
+        )
+    if result.without_state:
+        names = ", ".join(result.without_state[:5])
+        more = ", ..." if len(result.without_state) > 5 else ""
+        console.print(
+            f"[yellow]{len(result.without_state)} of them have nothing migrated under their "
+            f"source_id ({names}{more}). That is expected before an account's first pass. "
+            "After a rename it means the account is not tied to its earlier migration: set "
+            "users[].previous_source_id before running a delta."
+        )
+    if result.failed:
+        console.print(
+            f"[red]{result.failed} account(s) could not be recorded; see the lines above."
+        )
+        raise typer.Exit(1)
+
+
 @app.command("init-config")
 def init_config(
     source_type: Annotated[

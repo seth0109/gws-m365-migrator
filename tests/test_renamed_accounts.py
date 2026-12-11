@@ -21,15 +21,18 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from pydantic import ValidationError
 from sqlalchemy import select, update
+from typer.testing import CliRunner
 
 from migrator.auth.ms_auth import MSTokenProvider
+from migrator.cli import app
 from migrator.config import CLOUD_ENDPOINTS, Config, UserMapping
 from migrator.configgen import parse_mapping_csv
 from migrator.context import JobContext
 from migrator.microsoft import graph_client
-from migrator.orchestrator import Orchestrator
+from migrator.orchestrator import AccountsRecorded, Orchestrator
 from migrator.state.db import (
     StateConflict,
     count_failed_items_since,
@@ -69,6 +72,7 @@ class _Directory:
 
     def __init__(self, accounts: dict[str, str]) -> None:
         self.accounts = dict(accounts)
+        self.asked: list[str] = []  # the path of every request, in order
 
     def rename(self, old: str, new: str) -> None:
         self.accounts[new] = self.accounts.pop(old)
@@ -76,6 +80,7 @@ class _Directory:
     def __call__(self, req: httpx.Request) -> httpx.Response:
         path = req.url.path
         assert req.method == "GET"
+        self.asked.append(path)
         if path == "/v1.0/users":  # the "similar sign-in names" search
             return httpx.Response(200, json={"value": []})
         if m := re.fullmatch(r"/v1\.0/users/([^/]+)", path):
@@ -136,17 +141,10 @@ def _config(tmp_path: Path, users: list[dict[str, str]], m365_source: bool = Tru
     })
 
 
-def _run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    users: list[dict[str, str]],
-    box: _Mailbox,
-    src: _Directory | None,
-    dst: _Directory,
-    mode: str = "delta",
-) -> int:
-    """One invocation of the tool with this `users[]`; returns the failed runs.
-    Without `src` the source is IMAP, which has no directory to ask."""
+def _route(
+    monkeypatch: pytest.MonkeyPatch, src: _Directory | None, dst: _Directory
+) -> None:
+    """Every Graph client talks to these two directories instead of the network."""
 
     def route(req: httpx.Request) -> httpx.Response:
         if req.url.host == SRC_HOST:
@@ -163,7 +161,32 @@ def _run(
     monkeypatch.setattr(
         MSTokenProvider, "from_config", classmethod(lambda cls, cfg: _Tokens(cfg))
     )
-    orch = Orchestrator(_config(tmp_path, users, m365_source=src is not None))
+
+
+def _orchestrator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    users: list[dict[str, str]],
+    src: _Directory | None,
+    dst: _Directory,
+) -> Orchestrator:
+    """The tool started with this `users[]`. Without `src` the source is IMAP,
+    which has no directory to ask."""
+    _route(monkeypatch, src, dst)
+    return Orchestrator(_config(tmp_path, users, m365_source=src is not None))
+
+
+def _run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    users: list[dict[str, str]],
+    box: _Mailbox,
+    src: _Directory | None,
+    dst: _Directory,
+    mode: str = "delta",
+) -> int:
+    """One pass with this `users[]`; returns the number of failed runs."""
+    orch = _orchestrator(tmp_path, monkeypatch, users, src, dst)
     return orch.run_workload("mail", box.job, mode=mode, max_workers=2)
 
 
@@ -407,6 +430,160 @@ def test_whatif_leaves_the_state_where_it_is(
     monkeypatch.setattr(_Mailbox, "job", lambda self, ctx: inventory(ctx))
     assert _run(tmp_path, monkeypatch, users, _Mailbox(), src, dst, mode="whatif") == 0
     assert seen == [NEW_SRC] and _filed_under() == {OLD_SRC: 3}
+
+
+# ── recording the ids without running a pass (`migrator record-accounts`) ────
+
+
+def _links() -> set[tuple[str, str | None, str | None]]:
+    with session_scope() as s:
+        return {
+            (a.user_email, a.source_account_id, a.dest_account_id)
+            for a in s.query(AccountLink)
+        }
+
+
+def test_recording_the_ids_before_the_cutover_is_enough_to_be_recognised_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first sync predates the id record, and there is no time for a delta.
+    _migrated_by_an_earlier_version(tmp_path, OLD_SRC, "m1", "m2")
+    src, dst = _tenants()
+    before = [{"source_id": OLD_SRC, "dest_id": OLD_DST}]
+
+    result = _orchestrator(tmp_path, monkeypatch, before, src, dst).record_accounts()
+
+    assert result == AccountsRecorded(total=1, failed=0, with_source_id=1, without_state=[])
+    assert _links() == {(OLD_SRC, "src-alice", "dst-alice")}
+    # One directory lookup per side: no mailbox is probed, nothing is written.
+    assert src.asked == [f"/v1.0/users/{OLD_SRC}"]
+    assert dst.asked == [f"/v1.0/users/{OLD_DST}"]
+    assert _filed_under() == {OLD_SRC: 4}  # no pass ran: the migration state is untouched
+    with session_scope() as s:
+        assert s.query(JobRun).count() == 1  # ...and no run was logged
+
+    _cutover(src, dst)
+    box = _Mailbox("m1", "m2", "m3")
+    after = [{"source_id": NEW_SRC, "dest_id": NEW_DST}]  # no previous_source_id
+    assert _run(tmp_path, monkeypatch, after, box, src, dst) == 0
+    assert box.imported == [(NEW_SRC, "m3")]
+
+
+def test_recording_after_the_config_edit_ties_accounts_and_names_the_ones_left_untied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_bob, new_bob = "bob@contoso.com", "bob@contoso-old.onmicrosoft.com"
+    _migrated_by_an_earlier_version(tmp_path, OLD_SRC, "m1")
+    _migrated_by_an_earlier_version(tmp_path, old_bob, "m1")
+    src = _Directory({NEW_SRC: "src-alice", new_bob: "src-bob"})
+    dst = _Directory({NEW_DST: "dst-alice", old_bob: "dst-bob"})
+    users = [
+        {"source_id": NEW_SRC, "dest_id": NEW_DST, "previous_source_id": OLD_SRC},
+        {"source_id": new_bob, "dest_id": old_bob},  # renamed, and the link was forgotten
+    ]
+
+    result = _orchestrator(tmp_path, monkeypatch, users, src, dst).record_accounts()
+
+    assert (result.total, result.failed) == (2, 0)
+    assert result.without_state == [new_bob]  # what a delta would refuse, found beforehand
+    assert _filed_under() == {NEW_SRC: 3, old_bob: 3}  # alice is tied; bob's state waits
+
+
+def test_an_account_that_does_not_resolve_is_reported_and_the_others_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    src = _Directory({OLD_SRC: "src-alice", "carol@contoso.com": "src-carol"})
+    dst = _Directory({OLD_DST: "dst-alice"})  # carol has no destination account yet
+    users = [
+        {"source_id": OLD_SRC, "dest_id": OLD_DST},
+        {"source_id": "carol@contoso.com", "dest_id": "carol@contoso-new.onmicrosoft.us"},
+    ]
+    with caplog.at_level("ERROR"):
+        result = _orchestrator(tmp_path, monkeypatch, users, src, dst).record_accounts()
+
+    assert (result.total, result.failed, result.with_source_id) == (2, 1, 1)
+    assert _links() == {(OLD_SRC, "src-alice", "dst-alice")}
+    first, explained = (r.getMessage() for r in caplog.records)
+    assert first == (
+        "Not recorded: carol@contoso.com — destination: "
+        "no user 'carol@contoso-new.onmicrosoft.us'."
+    )
+    assert explained.startswith("1 of 2 account(s) not recorded. Destination tenant dst-tenant")
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+def test_only_the_named_users_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _Directory({OLD_SRC: "src-alice", "bob@contoso.com": "src-bob"})
+    dst = _Directory({OLD_DST: "dst-alice", "bob@new.us": "dst-bob"})
+    users = [
+        {"source_id": OLD_SRC, "dest_id": OLD_DST},
+        {"source_id": "bob@contoso.com", "dest_id": "bob@new.us"},
+    ]
+    orch = _orchestrator(tmp_path, monkeypatch, users, src, dst)
+    assert orch.record_accounts([orch.config.users[1]]).total == 1
+    assert _links() == {("bob@contoso.com", "src-bob", "dst-bob")}
+
+
+def _record_accounts_cli(
+    tmp_path: Path, users: list[dict[str, str]], source: dict[str, str]
+) -> tuple[int, str]:
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({
+        "state_db": str(tmp_path / "state.db"),
+        "log_file": None,
+        "source": source,
+        "destination": {
+            "tenant_id": "dst-tenant", "client_id": "c", "client_secret": "s",
+            "cloud": "gcc_high",
+        },
+        "users": users,
+    }), encoding="utf-8")
+    result = CliRunner().invoke(
+        app, ["record-accounts", "--config", str(config)], env={"COLUMNS": "250"}
+    )
+    return result.exit_code, " ".join(result.output.split())
+
+
+_M365 = {"type": "microsoft365", "tenant_id": "src-tenant", "client_id": "c", "client_secret": "s"}
+
+
+def test_the_command_records_every_account_and_exits_0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _migrated_by_an_earlier_version(tmp_path, OLD_SRC, "m1")
+    _route(monkeypatch, *_tenants())
+    code, out = _record_accounts_cli(tmp_path, [{"source_id": OLD_SRC, "dest_id": OLD_DST}], _M365)
+    assert code == 0
+    assert "Recorded the account ids of 1 of 1 user(s)." in out
+    assert "previous_source_id" not in out  # nothing to tie, nothing to warn about
+    assert _links() == {(OLD_SRC, "src-alice", "dst-alice")}
+
+
+def test_the_command_exits_1_when_an_account_could_not_be_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, _Directory({}), _Directory({OLD_DST: "dst-alice"}))
+    code, out = _record_accounts_cli(tmp_path, [{"source_id": OLD_SRC, "dest_id": OLD_DST}], _M365)
+    assert code == 1
+    assert "Recorded the account ids of 0 of 1 user(s)." in out
+    assert "1 account(s) could not be recorded" in out
+
+
+def test_the_command_says_when_the_source_has_no_ids_and_who_has_no_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route(monkeypatch, None, _Directory({NEW_DST: "dst-alice"}))
+    code, out = _record_accounts_cli(
+        tmp_path,
+        [{"source_id": "alice@new.example", "dest_id": NEW_DST}],
+        {"type": "imap", "host": "imap.example"},
+    )
+    assert code == 0
+    assert "A 'imap' source has no directory id to record" in out
+    assert "1 of them have nothing migrated under their source_id (alice@new.example)" in out
+    assert _links() == {("alice@new.example", None, "dst-alice")}  # the destination's is kept
 
 
 # ── the config ───────────────────────────────────────────────────────────────

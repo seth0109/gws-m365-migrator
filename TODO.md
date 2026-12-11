@@ -20,6 +20,12 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
   destination item ids recorded for delta updates and the OneDrive delta link
   are still accepted after the sign-in names change — run the delta for one
   renamed pilot user first.
+- **`migrator record-accounts`** records those object ids without running a
+  pass (two directory lookups per mapping, nothing migrated, nothing written
+  to either tenant), so recognition by object id no longer depends on a delta
+  having been run with this version before the cutover. Run after the config
+  edit it ties renamed accounts to their earlier state as the next run would
+  and lists the mappings left with no state.
 
 ## Recently completed (2026-12-11 OneDrive provisioning)
 
