@@ -16,7 +16,12 @@ from .invites import InviteCounts, InviteReport
 from .microsoft.accounts import AccountNotReady, resolve_account
 from .microsoft.graph_client import GraphClient
 from .orchestrator import JobFn, Orchestrator
-from .state.db import count_failed_items_since, count_items_left_incomplete, session_scope
+from .state.db import (
+    count_failed_items_since,
+    count_items_kept_elsewhere,
+    count_items_left_incomplete,
+    session_scope,
+)
 
 app = typer.Typer(help="Multi-source → Microsoft 365 migration tool", no_args_is_help=True)
 console = Console()
@@ -115,13 +120,23 @@ def _exit_if_failures(failed_users: int, since: datetime) -> None:
         failed_items = count_failed_items_since(s, since)
         outstanding = count_failed_items_since(s, datetime(1970, 1, 1))
         incomplete = count_items_left_incomplete(s)
+        elsewhere = count_items_kept_elsewhere(s)
     if incomplete:
         # Not a failure (the messages are migrated, and it is the configured
         # answer to what the cloud cannot take), but not nothing either.
         console.print(
             f"[yellow]{incomplete} migrated message(s) are missing an attachment over "
             "3 MB, which the destination cloud cannot take (all users, all runs). Each "
-            "has a text file in its place; `migrator validate` lists them."
+            "has a text file in its place; `migrator validate` lists them. With "
+            "workloads.mail.oversize_attachments: onedrive, a pass that lists those "
+            "messages saves the attachments to the owner's OneDrive."
+        )
+    if elsewhere:
+        console.print(
+            f"{elsewhere} migrated message(s) have their attachment(s) over 3 MB in the "
+            "owner's OneDrive, under 'Migrated mail attachments', instead of in the "
+            "message (all users, all runs).",
+            highlight=False,
         )
     if failed_users or failed_items:
         console.print(

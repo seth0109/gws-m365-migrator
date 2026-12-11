@@ -257,9 +257,13 @@ class MailWorkloadConfig(WorkloadConfig):
     # have in the US Government clouds (gcc_high, dod): there it cannot be put
     # on a message at all. "placeholder" (default) migrates the message with
     # a short text file in the attachment's place, naming the file and its
-    # size, and records what was left out; "fail" leaves the whole message
-    # unmigrated (a failed item). No effect in the other clouds.
-    oversize_attachments: Literal["placeholder", "fail"] = "placeholder"
+    # size, and records what was left out; "onedrive" does the same and also
+    # uploads the file to the mailbox owner's OneDrive, in a folder named
+    # after the message (it needs the files workload's permissions, and falls
+    # back to the plain note for an account without a OneDrive); "fail" leaves
+    # the whole message unmigrated (a failed item). No effect in the other
+    # clouds.
+    oversize_attachments: Literal["placeholder", "onedrive", "fail"] = "placeholder"
 
 
 class WorkloadsConfig(BaseModel):

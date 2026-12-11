@@ -4,6 +4,39 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 attachments over 3 MB saved to OneDrive)
+
+- **`workloads.mail.oversize_attachments: onedrive` puts the attachments a
+  GCC High / DoD mailbox cannot take in its owner's OneDrive.** Graph cannot
+  add an attachment over 3 MB to a message there, but a drive upload works
+  in every cloud. The message is migrated as under `placeholder`; the file
+  goes to `Migrated mail attachments/<year>/<date received> <subject>/
+  <file name>` and the text file in the message names that folder (no link,
+  by decision: the goal is only that the user has every file).
+  (`workloads/mail_attachments.py`; the importer hands the attachment to a
+  `keep` callback from `_stand_in`, in both import modes and for a 405 at
+  runtime.)
+- **One folder per message, recorded in `FolderMap`** (workload
+  `mail_attachments`, keyed by the source message id). It is created new, so
+  two messages with one subject and day get a folder each, and every later
+  write for the message goes to the recorded folder and replaces by name: a
+  retried import or a second pass never uploads a file next to itself.
+- **Messages already migrated with only the note are caught up.** A pass
+  that lists a `done` message whose record says an attachment was left out
+  reads it from the source again, saves the attachments and rewrites the
+  record (`mail_job._catch_up`); the message in the mailbox is not touched.
+  With an M365 source and `replay_read_state` on, every delta does this.
+- **Saving never fails an import.** No OneDrive (asked once per user and
+  run), a shared mailbox, a refused upload: the attachment is left out as
+  under `placeholder` and a later pass tries again. The end-of-run total and
+  the `validate` report now tell "still missing" from "in OneDrive"
+  (`NOTE_LEFT_OUT` / `NOTE_SAVED`, `count_items_kept_elsewhere`).
+- Also fixed on the way: a MIME import that Graph rejected and that was
+  retried recorded each left-out attachment once per attempt.
+- Tests: `tests/test_mail_attachments.py`, against a model of the mailbox
+  and the OneDrive behind a real `GraphClient`. Not run against a live
+  tenant yet.
+
 ## Recently completed (2026-12-11 mailbox cleanup: incomplete copies, duplicates)
 
 - **`migrator cleanup-incomplete` removes the incomplete copies earlier runs
@@ -368,25 +401,33 @@ Found on a live commercial → GCC High cutover.
 
 ## Open — Correctness / data fidelity
 
-- **Next up (decided 2026-12-11): put the attachments over 3 MB in the
-  user's OneDrive (GCC High / DoD).** Graph cannot add them to the message
-  there (see Recently completed), so the message arrives with a note in
-  their place and the file itself is nowhere at the destination. The goal is
-  only that the user has every file: **no link in the message is needed.**
-  **Change adds:** `oversize_attachments: onedrive`, which uploads each such
-  attachment to the mailbox owner's OneDrive (drive upload sessions do exist
-  in those clouds, and `microsoft/files.py` already has the writer) into one
-  folder, for example `Migrated mail attachments/<received date> <subject>/
-  <file name>`; the note already left in the message can name that folder.
-  To settle when building it: (1) the messages already migrated with a note
-  (`done` mail rows with `last_error`) need a pass that fetches just those
-  attachments from the source, keyed by the row's source message id;
-  (2) a shared mailbox has no OneDrive, so either the note stays as it is or
-  the files go to a named account; (3) the OneDrive may have to be requested
-  first (`ensure_onedrive`); (4) file names go through the path sanitizer
-  and two attachments can share a name. Microsoft's mailbox import API is
-  listed as not available in the US Government clouds, so it is not a way
-  around this.
+- **`oversize_attachments: onedrive`: what it does not reach.**
+  (1) *The note in a message that was migrated before the file was saved
+  still says "not migrated".* The catch-up saves the file and updates the
+  state record only. **Change adds:** replace that one attachment on the
+  migrated message (delete the note, add the one that names the folder; both
+  are under 3 MB, so both calls exist in every cloud).
+  (2) *The catch-up only sees messages a pass lists.* A Gmail or IMAP delta,
+  and an M365 delta with `replay_read_state` off, never list `done` mail, so
+  those need a full pass; and the source mailbox must still be readable.
+  **Change adds:** a command that walks the `done` mail rows with a left-out
+  record and fetches just those messages by source id.
+  (3) *A shared mailbox has no OneDrive*, so its attachments stay notes.
+  **Change adds:** an optional per-mapping target (another account's
+  OneDrive or a SharePoint library), shared with the files item below.
+  (4) *The mail job waits for a missing OneDrive* (`ensure_onedrive`, about
+  2.5 min) once per user and run whenever there is something to save, also
+  for an account that will never have one. **Change adds:** request without
+  waiting in the mail job, and let the next pass catch up.
+  (5) *Not run against a live GCC High tenant.* The file of up to 4 MB is a
+  plain PUT, which replaces by name by default according to the driveItem
+  resource page; the upload session above that asks for `replace`
+  explicitly. Microsoft lists `Sites.ReadWrite.All` as the application
+  permission of `driveItem: createUploadSession`; the files workload uses
+  the same call, so a tenant where it uploads large files is covered.
+  (6) Nothing removes a saved file when its message is deleted later, and
+  the catch-up saves every attachment over 3 MB of the message, which in
+  `mime` mode can include an inline image the message itself still carries.
 
 - **Creating events with attendees sends invitations — confirmed live
   (2026-12-11): do not run `calendar` into a tenant whose users are live.**

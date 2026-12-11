@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import func, select
 
 from .config import Config
-from .state.db import init_db, session_scope
+from .state.db import NOTE_LEFT_OUT, NOTE_SAVED, init_db, session_scope
 from .state.models import ItemMap
 
 log = logging.getLogger(__name__)
@@ -82,28 +82,37 @@ def generate_report(cfg: Config, output_path: Path) -> None:
             })
 
         # Migrated, but not whole: mail whose attachment over 3 MB the
-        # destination cloud could not take (mail_job records what is missing).
+        # destination cloud could not take. mail_job records what is missing,
+        # and what was saved to the owner's OneDrive instead of the message; a
+        # message with some of each is in both lists.
         incomplete: list[dict[str, Any]] = []
-        incomplete_rows = s.execute(
+        elsewhere: list[dict[str, Any]] = []
+        noted_rows = s.execute(
             select(ItemMap)
             .where(ItemMap.status == "done", ItemMap.last_error.is_not(None))
             .order_by(ItemMap.user_email, ItemMap.workload)
         ).scalars().all()
-        for row in incomplete_rows:
-            incomplete.append({
+        for row in noted_rows:
+            note = row.last_error or ""
+            entry = {
                 "user": row.user_email,
                 "workload": row.workload,
                 "source_id": row.source_id,
-                "note": row.last_error or "",
-            })
+                "note": note,
+            }
+            if NOTE_SAVED in note:
+                elsewhere.append(entry)
+            if NOTE_LEFT_OUT in note or NOTE_SAVED not in note:
+                incomplete.append(entry)
 
-    _write_html(rows, failures, incomplete, output_path)
+    _write_html(rows, failures, incomplete, elsewhere, output_path)
 
 
 def _write_html(
     rows: list[dict[str, Any]],
     failures: list[dict[str, Any]],
     incomplete: list[dict[str, Any]],
+    elsewhere: list[dict[str, Any]],
     output_path: Path,
 ) -> None:
     # Error texts and notes carry what the mailboxes hold (subjects, file
@@ -123,11 +132,15 @@ def _write_html(
         for f in failures
     )
 
-    incomplete_rows = "\n".join(
-        f"<tr><td>{escape(i['user'])}</td><td>{escape(i['workload'])}</td>"
-        f"<td>{escape(i['source_id'])}</td><td>{escape(i['note'])}</td></tr>"
-        for i in incomplete
-    )
+    def noted(entries: list[dict[str, Any]]) -> str:
+        return "\n".join(
+            f"<tr><td>{escape(i['user'])}</td><td>{escape(i['workload'])}</td>"
+            f"<td>{escape(i['source_id'])}</td><td>{escape(i['note'])}</td></tr>"
+            for i in entries
+        )
+
+    incomplete_rows = noted(incomplete)
+    elsewhere_rows = noted(elsewhere)
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -162,6 +175,14 @@ DoD). A short text file stands in for each one.</p>
 <table>
 <tr><th>User</th><th>Workload</th><th>Source ID</th><th>Left out</th></tr>
 {incomplete_rows}
+</table>
+<h2>Attachments in OneDrive instead of in the message</h2>
+<p>With <code>oversize_attachments: onedrive</code>, an attachment over 3 MB that such a
+cloud cannot add to a message is uploaded to the mailbox owner's OneDrive, in the folder
+named here. The message has a short text file in its place that names the folder.</p>
+<table>
+<tr><th>User</th><th>Workload</th><th>Source ID</th><th>Saved</th></tr>
+{elsewhere_rows}
 </table>
 </body>
 </html>"""

@@ -4,8 +4,9 @@ import base64
 import email
 import logging
 import os
+import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from email import policy
 from pathlib import Path
@@ -70,9 +71,18 @@ class OmittedAttachment:
 
     name: str
     size: int  # bytes
+    # Where it was put instead (the OneDrive folder it is in); None when it is
+    # nowhere at the destination.
+    saved_to: str | None = None
 
     def __str__(self) -> str:
         return f"{self.name} ({_megabytes(self.size)})"
+
+
+# Puts an attachment the mailbox cannot take somewhere else at the destination
+# and returns where, in words for its owner (`workloads/mail_attachments.py`:
+# a folder of the OneDrive); None when it could not. (name, content type, data).
+Keeper = Callable[[str, str, bytes], str | None]
 
 
 class AttachmentTooLarge(Exception):
@@ -125,33 +135,51 @@ def _b64_size(encoded: str) -> int:
 
 
 def _stand_in(
-    name: str, content_type: str, size: int,
-    oversize: str, omitted: list[OmittedAttachment] | None,
+    part: _Part,
+    oversize: str,
+    omitted: list[OmittedAttachment] | None,
+    keep: Keeper | None = None,
 ) -> _Part:
     """What goes on the message in place of an attachment the destination cannot
-    take: a short text file saying what is missing. Under `oversize="fail"`
-    there is no stand-in, and the message is not migrated."""
+    take: a short text file saying what is missing, and where the file is when
+    `keep` put it somewhere else. Under `oversize="fail"` there is no stand-in,
+    and the message is not migrated."""
+    name, content_type, size = part.name, part.content_type, len(part.data)
     if oversize == "fail":
         raise AttachmentTooLarge(
             f"attachment {name!r} ({_megabytes(size)}) is over the 3 MB this Microsoft 365 "
             "cloud takes through Graph (it has no attachment upload session); "
             "workloads.mail.oversize_attachments is 'fail', so the message was not migrated"
         )
+    where: str | None = None
+    if keep is not None:
+        try:
+            where = keep(name, content_type, part.data)
+        except Exception as exc:  # noqa: BLE001 - the message is migrated either way
+            log.warning("Attachment %r could not be saved outside the mailbox: %s", name, exc)
     if omitted is not None:
-        omitted.append(OmittedAttachment(name, size))
-    text = (
-        "This attachment was not copied when the mailbox was migrated.\r\n\r\n"
+        omitted.append(OmittedAttachment(name, size, where))
+    details = (
         f"File: {name}\r\n"
         f"Size: {_megabytes(size)}\r\n"
         f"Type: {content_type}\r\n\r\n"
         "It is larger than 3 MB, the most that this Microsoft 365 environment accepts "
-        "for one attachment from a migration. The rest of the message is complete. "
-        "Ask your administrator if you need the file.\r\n"
+        "for one attachment from a migration. The rest of the message is complete."
     )
+    if where:
+        text = (
+            "This attachment is not in the message. It was saved to your OneDrive "
+            f"instead, in this folder:\r\n\r\n{where}\r\n\r\n{details}\r\n"
+        )
+    else:
+        text = (
+            "This attachment was not copied when the mailbox was migrated.\r\n\r\n"
+            f"{details} Ask your administrator if you need the file.\r\n"
+        )
     return _Part(
         # A plain attachment even where the original was an inline image: the
         # note is not something the body can display in its place.
-        name=f"{name[:180]} (not migrated).txt",
+        name=f"{name[:180]} ({'in OneDrive' if where else 'not migrated'}).txt",
         content_type="text/plain",
         # A BOM only when it is needed to say the text is UTF-8.
         data=text.encode("ascii" if text.isascii() else "utf-8-sig"),
@@ -179,6 +207,7 @@ def _attach_all(
     parts: Iterable[_Part],
     oversize: str,
     omitted: list[OmittedAttachment] | None,
+    keep: Keeper | None = None,
 ) -> None:
     """Add every attachment to a message that was just created — or leave no
     message. A message that is missing attachments must not stay behind: the
@@ -194,9 +223,7 @@ def _attach_all(
             except _UploadSessionRefused:
                 # A cloud that is not known to lack upload sessions refused this
                 # one: the same answer as where it is known (a note, or no message).
-                note = _stand_in(
-                    part.name, part.content_type, len(part.data), oversize, omitted
-                )
+                note = _stand_in(part, oversize, omitted, keep)
                 _add_attachment(
                     gc, ms_user_id, message_id, note.name, note.content_type, note.data
                 )
@@ -310,6 +337,7 @@ def import_message(
     mode: str = "json",
     oversize: str = "placeholder",
     omitted: list[OmittedAttachment] | None = None,
+    keep: Keeper | None = None,
 ) -> str:
     """Import one message using the configured strategy.
 
@@ -324,17 +352,20 @@ def import_message(
     attachment the destination cannot take — over 3 MB in a cloud without
     attachment upload sessions: `"placeholder"` imports the message with a short
     text file in its place and appends what was left out to `omitted`; `"fail"`
-    raises `AttachmentTooLarge`. Either way the destination is left with a
-    complete message or with none: an import that fails after the message was
-    created removes it again (`IncompleteImport` if that fails as well)."""
+    raises `AttachmentTooLarge`. With `keep` (`"onedrive"`), each such attachment
+    is handed to it first and the text file says where it went; one that `keep`
+    could not take is left out as under `"placeholder"`, never a failed import.
+    Either way the destination is left with a complete message or with none: an
+    import that fails after the message was created removes it again
+    (`IncompleteImport` if that fails as well)."""
     if mode == "mime":
         return import_mime_message(
-            gc, ms_user_id, folder_id, raw_mime, oversize=oversize, omitted=omitted
+            gc, ms_user_id, folder_id, raw_mime, oversize=oversize, omitted=omitted, keep=keep
         )
     return import_json_message(
         gc, ms_user_id, folder_id, raw_mime,
         is_read=is_read, is_flagged=is_flagged, categories=categories,
-        oversize=oversize, omitted=omitted,
+        oversize=oversize, omitted=omitted, keep=keep,
     )
 
 
@@ -349,6 +380,7 @@ def import_json_message(
     categories: list[str] | None = None,
     oversize: str = "placeholder",
     omitted: list[OmittedAttachment] | None = None,
+    keep: Keeper | None = None,
 ) -> str:
     """Create the message via the JSON message API with migration fidelity.
 
@@ -366,10 +398,8 @@ def import_json_message(
         # Decided before anything is created: under "fail" nothing is written,
         # and a note is small enough to ride on the create itself.
         attachments = [
-            _file_attachment(_stand_in(
-                str(a["name"]), str(a["contentType"]), size, oversize, omitted
-            ))
-            if (size := _b64_size(str(a["contentBytes"]))) > _LARGE_ATTACHMENT_THRESHOLD
+            _file_attachment(_stand_in(_attachment_part(a), oversize, omitted, keep))
+            if _b64_size(str(a["contentBytes"])) > _LARGE_ATTACHMENT_THRESHOLD
             else a
             for a in attachments
         ]
@@ -398,17 +428,19 @@ def import_json_message(
 
     message_id = str(result["id"])
     if attachments and not inline_attachments:
-        parts = (
-            _Part(
-                str(att["name"]), str(att["contentType"]),
-                base64.b64decode(str(att["contentBytes"])),
-                is_inline=bool(att.get("isInline")),
-                content_id=str(att["contentId"]) if att.get("contentId") else None,
-            )
-            for att in attachments
-        )
-        _attach_all(gc, ms_user_id, message_id, parts, oversize, omitted)
+        parts = (_attachment_part(att) for att in attachments)
+        _attach_all(gc, ms_user_id, message_id, parts, oversize, omitted, keep)
     return message_id
+
+
+def _attachment_part(att: dict[str, Any]) -> _Part:
+    """A Graph fileAttachment body as the part it was built from."""
+    return _Part(
+        str(att["name"]), str(att["contentType"]),
+        base64.b64decode(str(att["contentBytes"])),
+        is_inline=bool(att.get("isInline")),
+        content_id=str(att["contentId"]) if att.get("contentId") else None,
+    )
 
 
 def _build_json_message(
@@ -494,6 +526,7 @@ def import_mime_message(
     *,
     oversize: str = "placeholder",
     omitted: list[OmittedAttachment] | None = None,
+    keep: Keeper | None = None,
 ) -> str:
     """Import a raw MIME message into the given mail folder, returning its id.
 
@@ -515,12 +548,17 @@ def import_mime_message(
     # send (CRLF expansion grows the message); _post_mime re-normalizes too, since
     # the large-attachment path re-serializes back to bare LF.
     raw_mime = _normalize_crlf(raw_mime)
+    # Each attempt below decides again what is left out: what a refused attempt
+    # listed is dropped before the next one, or it would be recorded twice.
+    listed = len(omitted) if omitted is not None else 0
     try:
-        return _import_mime(gc, ms_user_id, folder_id, raw_mime, oversize, omitted)
+        return _import_mime(gc, ms_user_id, folder_id, raw_mime, oversize, omitted, keep)
     except httpx.HTTPStatusError as exc:
         if not _is_deserialize_400(exc):
             raise
         _log_mime_diagnostic(raw_mime)
+    if omitted is not None:
+        del omitted[listed:]
 
     # Graph couldn't parse the raw MIME. Strip Gmail's bulky trace/auth headers
     # (Received/ARC/DKIM/X-Google-* — their long, often unfoldable lines are the
@@ -530,17 +568,19 @@ def import_mime_message(
     if cleaned is not None and cleaned != raw_mime:
         try:
             log.warning("Retrying import with trace headers stripped (%d bytes)", len(cleaned))
-            return _import_mime(gc, ms_user_id, folder_id, cleaned, oversize, omitted)
+            return _import_mime(gc, ms_user_id, folder_id, cleaned, oversize, omitted, keep)
         except httpx.HTTPStatusError as exc:
             if not _is_deserialize_400(exc):
                 raise
+        if omitted is not None:
+            del omitted[listed:]
 
     # Last resort: build the message via the JSON API (same machinery as the
     # default json import mode — sender/dates/flags carried via MAPI extended
     # properties, body re-encoded from the parsed MIME).
     log.warning("MIME import failed after cleanup; falling back to JSON message create")
     return _import_via_json(
-        gc, ms_user_id, folder_id, raw_mime, oversize=oversize, omitted=omitted
+        gc, ms_user_id, folder_id, raw_mime, oversize=oversize, omitted=omitted, keep=keep
     )
 
 
@@ -551,6 +591,7 @@ def _import_mime(
     raw_mime: bytes,
     oversize: str = "placeholder",
     omitted: list[OmittedAttachment] | None = None,
+    keep: Keeper | None = None,
 ) -> str:
     """Core MIME import: single POST under the cap, else strip-and-reattach."""
     if len(raw_mime) <= _MAX_MIME_SINGLE_POST:
@@ -561,12 +602,12 @@ def _import_mime(
     if not upload_sessions_offered(gc):
         # Before the message exists, as in the JSON import.
         parts = [
-            _stand_in(p.name, p.content_type, len(p.data), oversize, omitted)
+            _stand_in(p, oversize, omitted, keep)
             if len(p.data) > _LARGE_ATTACHMENT_THRESHOLD else p
             for p in parts
         ]
     message_id = _post_mime(gc, ms_user_id, folder_id, stripped)
-    _attach_all(gc, ms_user_id, message_id, parts, oversize, omitted)
+    _attach_all(gc, ms_user_id, message_id, parts, oversize, omitted, keep)
     return message_id
 
 
@@ -635,6 +676,7 @@ def _import_via_json(
     *,
     oversize: str = "placeholder",
     omitted: list[OmittedAttachment] | None = None,
+    keep: Keeper | None = None,
 ) -> str:
     """MIME-mode last resort: same JSON create as the default import mode.
 
@@ -642,8 +684,37 @@ def _import_via_json(
     flags after import."""
     return import_json_message(
         gc, ms_user_id, folder_id, raw_mime, is_read=True, categories=None,
-        oversize=oversize, omitted=omitted,
+        oversize=oversize, omitted=omitted, keep=keep,
     )
+
+
+def attachments_over_limit(raw_mime: bytes) -> list[tuple[str, str, bytes]]:
+    """(name, content type, data) of every attachment of a message that is
+    over the 3 MB a cloud without attachment upload sessions takes: the ones an
+    import there replaces by a note. Used to fetch them again for a message
+    that was migrated with the note."""
+    msg = email.message_from_bytes(_normalize_crlf(raw_mime), policy=policy.default)
+    _, attachments = _graph_body_and_attachments(msg)
+    return [
+        (part.name, part.content_type, part.data)
+        for part in map(_attachment_part, attachments)
+        if len(part.data) > _LARGE_ATTACHMENT_THRESHOLD
+    ]
+
+
+def message_label(raw_mime: bytes) -> tuple[str, str]:
+    """(subject, day received as YYYY-MM-DD, in UTC) of a message, read from
+    its headers alone: what a folder kept for it is named after. The time is
+    the one the import gives the message (topmost `Received`, else `Date`);
+    either value may be ""."""
+    head = re.split(rb"\r?\n\r?\n", raw_mime, maxsplit=1)[0]
+    msg = email.message_from_bytes(head, policy=policy.default)
+    try:
+        subject = " ".join(str(msg["Subject"] or "").split())
+    except Exception:  # noqa: BLE001 - a header the parser cannot decode
+        subject = ""
+    received = _received_date(msg) or _parse_internet_date(msg["Date"]) or ""
+    return subject, received[:10]
 
 
 def _parse_internet_date(value: Any) -> str | None:

@@ -147,6 +147,30 @@ def ensure_folder(
         raise
 
 
+def create_folder(
+    gc: GraphClient,
+    drive_root: str,
+    user_key: str,
+    parent_id: str,
+    folder_name: str,
+) -> tuple[str, str]:
+    """Create a folder that is new, and return (id, the name it got).
+
+    Unlike `ensure_folder` this never hands back a folder that was already
+    there: where the name is taken, OneDrive picks a free one ("Name 1"). For a
+    caller that must have a folder of its own and records the id it was given."""
+    result = gc.post(
+        f"/{drive_root}/items/{parent_id}/children",
+        user_key=user_key,
+        json={
+            "name": folder_name,
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "rename",
+        },
+    )
+    return str(result["id"]), str(result.get("name") or folder_name)
+
+
 def _find_child_folder(
     gc: GraphClient, path: str, user_key: str, folder_name: str
 ) -> str | None:
@@ -185,12 +209,17 @@ def upload_large_file(
     parent_id: str,
     file_name: str,
     content: bytes,
+    conflict: str = "rename",
 ) -> str:
-    """Chunked upload session for files that may be large."""
+    """Chunked upload session for files that may be large.
+
+    `conflict` is what happens when the folder already holds that name:
+    "rename" (the default: the new file gets a free name) or "replace", for a
+    caller that owns the folder and may be writing the same file again."""
     session = gc.post(
         f"/{drive_root}/items/{parent_id}:/{_name_segment(file_name)}:/createUploadSession",
         user_key=user_key,
-        json={"item": {"@microsoft.graph.conflictBehavior": "rename"}},
+        json={"item": {"@microsoft.graph.conflictBehavior": conflict}},
     )
     upload_url: str = session["uploadUrl"]
 

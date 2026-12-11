@@ -77,20 +77,38 @@ def count_failed_items_since(session: Session, since: datetime) -> int:
     return count
 
 
-def count_items_left_incomplete(session: Session) -> int:
-    """Migrated mail that is missing something the destination could not take
-    (an attachment over 3 MB in a cloud without upload sessions): `done`, with
-    what was left out in `last_error`."""
+# How `mail_job` words, in the `last_error` of a `done` mail row, what the
+# migrated message does not carry itself. Rows written before the second one
+# existed use the first, so it must keep reading exactly like this.
+NOTE_LEFT_OUT = "attachment(s) over 3 MB left out: "
+NOTE_SAVED = "attachment(s) over 3 MB saved to OneDrive folder "
+
+
+def _count_noted(session: Session, wording: str) -> int:
     count: int = session.execute(
         select(func.count())
         .select_from(ItemMap)
         .where(
             ItemMap.workload == "mail",
             ItemMap.status == "done",
-            ItemMap.last_error.is_not(None),
+            ItemMap.last_error.contains(wording, autoescape=True),
         )
     ).scalar_one()
     return count
+
+
+def count_items_left_incomplete(session: Session) -> int:
+    """Migrated mail that is missing something the destination could not take
+    (an attachment over 3 MB in a cloud without upload sessions) and that is
+    nowhere else at the destination either: `done`, with what was left out in
+    `last_error`."""
+    return _count_noted(session, NOTE_LEFT_OUT)
+
+
+def count_items_kept_elsewhere(session: Session) -> int:
+    """Migrated mail with an attachment that is in the owner's OneDrive
+    instead of in the message (`oversize_attachments: onedrive`)."""
+    return _count_noted(session, NOTE_SAVED)
 
 
 def is_done(session: Session, user_email: str, workload: str, source_id: str) -> bool:
@@ -222,6 +240,23 @@ def get_folder_dest(session: Session, user_email: str, workload: str, source_pat
             FolderMap.source_path == source_path,
         )
     ).scalar_one_or_none()
+
+
+def get_folder(
+    session: Session, user_email: str, workload: str, source_path: str
+) -> tuple[str, str] | None:
+    """(destination id, destination path) recorded for a source folder, or
+    None. `get_folder_dest` is the id alone."""
+    row = session.execute(
+        select(FolderMap.dest_id, FolderMap.dest_path).where(
+            FolderMap.user_email == user_email,
+            FolderMap.workload == workload,
+            FolderMap.source_path == source_path,
+        )
+    ).first()
+    if row is None or not row[0]:
+        return None
+    return str(row[0]), str(row[1] or "")
 
 
 def upsert_folder(

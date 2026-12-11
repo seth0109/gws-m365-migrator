@@ -580,10 +580,11 @@ def test_replaying_state_keeps_the_record_of_what_was_left_out(tmp_path: Path) -
     assert _notes() == {"m1": _NOTE.format("m1")}
 
 
-def test_oversize_attachments_takes_the_two_policies_only() -> None:
+def test_oversize_attachments_takes_the_three_policies_only() -> None:
     from pydantic import ValidationError
 
     assert _config().workloads.mail.oversize_attachments == "placeholder"
     assert _config(oversize="fail").workloads.mail.oversize_attachments == "fail"
+    assert _config(oversize="onedrive").workloads.mail.oversize_attachments == "onedrive"
     with pytest.raises(ValidationError):
         _config(oversize="drop")

@@ -119,6 +119,29 @@ def test_a_run_says_how_many_migrated_messages_are_missing_an_attachment(
     out = " ".join(capsys.readouterr().out.split())
     assert "1 migrated message(s) are missing an attachment over 3 MB" in out
     assert "migrator validate" in out
+    assert "oversize_attachments: onedrive" in out  # what would save them
+    assert "in the owner's OneDrive" not in out.split("oversize_attachments: onedrive")[1]
+
+
+def test_a_run_says_how_many_messages_have_their_attachments_in_onedrive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from migrator.cli import _exit_if_failures, _utc_now_naive
+    from migrator.state.db import session_scope, upsert_item
+
+    Orchestrator(_config(tmp_path))  # initialises the state DB
+    with session_scope() as s:
+        for n in (1, 2):
+            upsert_item(
+                s, "alice@src", "mail", f"m{n}", dest_id=f"d{n}", status="done",
+                last_error="attachment(s) over 3 MB saved to OneDrive folder "
+                           "'Migrated mail attachments/2026/2026-11-02 Q4': plan.pdf (7.5 MB)",
+            )
+
+    _exit_if_failures(0, _utc_now_naive())  # saved, so nothing is missing: no exit
+    out = " ".join(capsys.readouterr().out.split())
+    assert "2 migrated message(s) have their attachment(s) over 3 MB in the owner's OneDrive" in out
+    assert "missing an attachment" not in out
 
 
 @pytest.mark.parametrize(

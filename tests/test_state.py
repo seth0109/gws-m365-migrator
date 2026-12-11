@@ -13,7 +13,10 @@ from pathlib import Path
 from sqlalchemy import select
 
 from migrator.state.db import (
+    NOTE_LEFT_OUT,
+    NOTE_SAVED,
     count_failed_items_since,
+    count_items_kept_elsewhere,
     count_items_left_incomplete,
     get_item_state,
     init_db,
@@ -93,12 +96,23 @@ def test_get_item_state_round_trips(tmp_path: Path) -> None:
 
 def test_items_left_incomplete_are_migrated_mail_with_a_note(tmp_path: Path) -> None:
     init_db(tmp_path / "s.db")
+    # As mail_job words them; rows written by earlier versions read like the first.
+    left_out = "attachment(s) over 3 MB left out: a.pdf (7.5 MB) | subject: Q4"
+    saved = f"{NOTE_SAVED}'Migrated mail attachments/2026/2026-11-02 Q4': b.pdf (7.8 MB)"
+    assert left_out.startswith(NOTE_LEFT_OUT)
     with session_scope() as s:
         upsert_item(s, "u", "mail", "m1", dest_id="d1", status="done")
-        upsert_item(s, "u", "mail", "m2", dest_id="d2", status="done", last_error="left out: a.pdf")
+        upsert_item(s, "u", "mail", "m2", dest_id="d2", status="done", last_error=left_out)
         upsert_item(s, "u", "mail", "m3", status="failed", last_error="boom")  # not migrated
         upsert_item(s, "u", "files", "f1", dest_id="d4", status="done", last_error="other")
+        # In the owner's OneDrive instead of in the message: not missing.
+        upsert_item(s, "u", "mail", "m5", dest_id="d5", status="done", last_error=saved)
+        # Some of each: counted as both.
+        upsert_item(
+            s, "u", "mail", "m6", dest_id="d6", status="done", last_error=f"{left_out}; {saved}"
+        )
     with session_scope() as s:
-        assert count_items_left_incomplete(s) == 1
+        assert count_items_left_incomplete(s) == 2
+        assert count_items_kept_elsewhere(s) == 2
         state = get_item_state(s, "u", "mail", "m2")
-    assert state is not None and state.last_error == "left out: a.pdf"
+    assert state is not None and state.last_error == left_out

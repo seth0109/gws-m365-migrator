@@ -737,6 +737,136 @@ def test_mime_mode_follows_the_same_rules() -> None:
     assert gc.deleted == ["/users/u/messages/id-1"]
 
 
+_KEPT_IN = "Migrated mail attachments/2025/2025-12-09 Drawings"
+
+
+def test_an_attachment_that_was_kept_elsewhere_gets_a_note_saying_where() -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    handed: list[tuple[str, str, int]] = []
+
+    def keep(name: str, content_type: str, data: bytes) -> str:
+        handed.append((name, content_type, len(data)))
+        return _KEPT_IN
+
+    gc = _MailboxGC(_GCC_HIGH)
+    omitted: list[OmittedAttachment] = []
+    import_json_message(
+        gc, "u", "inbox",  # type: ignore[arg-type]
+        _with_attachments(("plan.pdf", _3MB + 1), ("memo.pdf", 10)), omitted=omitted, keep=keep,
+    )
+    # Only what the mailbox cannot take is handed over, with its content.
+    assert handed == [("plan.pdf", "application/pdf", _3MB + 1)]
+    assert gc.paths() == [_CREATE]
+    sent = {a["name"]: a for a in gc.posts[0][1]["json"]["attachments"]}  # type: ignore[index]
+    assert set(sent) == {"plan.pdf (in OneDrive).txt", "memo.pdf"}
+    text = base64.b64decode(sent["plan.pdf (in OneDrive).txt"]["contentBytes"]).decode("ascii")
+    assert "saved to your OneDrive" in text and _KEPT_IN in text
+    assert "File: plan.pdf" in text and "Size: 3.0 MB" in text
+    assert "was not copied" not in text
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1, _KEPT_IN)]
+    assert str(omitted[0]) == "plan.pdf (3.0 MB)"
+
+
+@pytest.mark.parametrize("outcome", [None, RuntimeError("drive offline")])
+def test_an_attachment_that_could_not_be_kept_is_left_out_not_a_failed_import(
+    outcome: Exception | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    def keep(name: str, content_type: str, data: bytes) -> str | None:
+        if outcome is not None:
+            raise outcome
+        return None
+
+    gc = _MailboxGC(_GCC_HIGH)
+    omitted: list[OmittedAttachment] = []
+    with caplog.at_level("WARNING"):
+        dest = import_json_message(
+            gc, "u", "inbox",  # type: ignore[arg-type]
+            _with_attachments(("plan.pdf", _3MB + 1)), omitted=omitted, keep=keep,
+        )
+    assert dest == "id-1" and gc.deleted == []
+    (note,) = gc.posts[0][1]["json"]["attachments"]  # type: ignore[index]
+    assert note["name"] == "plan.pdf (not migrated).txt"
+    assert "was not copied" in base64.b64decode(note["contentBytes"]).decode("ascii")
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1)]
+    assert ("drive offline" in caplog.text) is (outcome is not None)
+
+
+def test_fail_policy_hands_nothing_over() -> None:
+    from migrator.microsoft.mail import AttachmentTooLarge, import_json_message
+
+    def keep(name: str, content_type: str, data: bytes) -> str:
+        raise AssertionError("asked to keep an attachment of a message that is not migrated")
+
+    gc = _MailboxGC(_GCC_HIGH)
+    with pytest.raises(AttachmentTooLarge):
+        import_json_message(
+            gc, "u", "inbox",  # type: ignore[arg-type]
+            _with_attachments(("plan.pdf", _3MB + 1)), oversize="fail", keep=keep,
+        )
+    assert gc.posts == []
+
+
+def test_a_405_at_runtime_hands_the_attachment_over_and_keeps_the_message() -> None:
+    from migrator.microsoft.mail import OmittedAttachment, import_json_message
+
+    gc = _MailboxGC(_GLOBAL)
+    gc.refuse = {2: _status(405)}  # the upload session, after the message was created
+    omitted: list[OmittedAttachment] = []
+    import_json_message(
+        gc, "u", "inbox",  # type: ignore[arg-type]
+        _with_attachments(("plan.pdf", _3MB + 1)), omitted=omitted,
+        keep=lambda name, content_type, data: _KEPT_IN,
+    )
+    assert gc.paths() == [_CREATE, f"{_ATTACH}/createUploadSession", _ATTACH]
+    assert gc.posts[2][1]["json"]["name"] == "plan.pdf (in OneDrive).txt"  # type: ignore[index]
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1, _KEPT_IN)] and gc.deleted == []
+
+
+def test_a_mime_import_that_is_retried_lists_what_it_left_out_once() -> None:
+    from migrator.microsoft.mail import OmittedAttachment
+
+    # A trace header, so that the retry has something to strip.
+    raw = b"Received: from a by b; Tue, 09 Dec 2025 13:42:55 +0000\r\n" + _with_attachments(
+        ("plan.pdf", _3MB + 1)
+    )
+    req = httpx.Request("POST", "https://graph.example/x")
+    cannot_parse = httpx.HTTPStatusError(
+        "boom", request=req,
+        response=httpx.Response(400, request=req, text="UnableToDeserializePostBody"),
+    )
+    gc = _MailboxGC(_GCC_HIGH)
+    gc.refuse = {1: cannot_parse}  # Graph rejects the raw MIME; the cleaned one goes in
+    omitted: list[OmittedAttachment] = []
+    import_mime_message(gc, "u", "inbox", raw, omitted=omitted)  # type: ignore[arg-type]
+    assert gc.paths() == [_CREATE, _CREATE, "/users/u/messages/id-2/attachments"]
+    assert omitted == [OmittedAttachment("plan.pdf", _3MB + 1)]
+
+
+def test_the_attachments_over_the_limit_are_the_ones_an_import_replaces() -> None:
+    from email.message import EmailMessage
+
+    from migrator.microsoft.mail import attachments_over_limit
+
+    inner = EmailMessage()
+    inner["Subject"] = "Forwarded"
+    inner.set_content("x" * (_3MB + 5))
+    m = EmailMessage()
+    m["Subject"] = "Drawings"
+    m.set_content("see attached")
+    m.add_attachment(b"a" * (_3MB + 1), maintype="application", subtype="pdf", filename="a.pdf")
+    m.add_attachment(b"b" * _3MB, maintype="application", subtype="pdf", filename="fits.pdf")
+    m.add_attachment(inner, filename="forwarded.eml")
+    found = attachments_over_limit(m.as_bytes().replace(b"\r\n", b"\n"))
+    assert [(name, kind) for name, kind, _ in found] == [
+        ("a.pdf", "application/pdf"), ("forwarded.eml", "message/rfc822"),
+    ]
+    assert found[0][2] == b"a" * (_3MB + 1)
+    assert attachments_over_limit(_with_attachments(("memo.pdf", 10))) == []
+
+
 @pytest.mark.parametrize("size", range(7))
 def test_b64_size_is_the_decoded_length(size: int) -> None:
     from migrator.microsoft.mail import _b64_size
