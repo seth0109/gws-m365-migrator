@@ -12,6 +12,7 @@ from rich.logging import RichHandler
 
 from .config import Config, UserMapping, load_config
 from .connectors.factory import source_capabilities
+from .invites import InviteCounts, InviteReport
 from .microsoft.accounts import AccountNotReady, resolve_account
 from .microsoft.graph_client import GraphClient
 from .orchestrator import JobFn, Orchestrator
@@ -311,6 +312,130 @@ def whatif(
             _pkg._current_manifest = None
 
     console.print(f"[green]Whatif manifest written: {output} ({count} items)")
+
+
+@app.command("whatif-invites")
+def whatif_invites(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="CSV of every event that would mail someone"),
+    ] = Path("invites_manifest.csv"),
+    internal_domain: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--internal-domain", "-d",
+            help="A mail domain of your own that no mapping shows, e.g. an alias domain "
+            "(repeatable). Addresses in any other domain count as external.",
+        ),
+    ] = None,
+) -> None:
+    """Dry run: count the invitation emails a calendar pass would send, and how
+    many of them would go to external addresses.
+
+    Reads the source calendars only. Nothing is sent, the destination is not
+    contacted, and it runs whether or not the calendar workload is enabled.
+    """
+    from rich.markup import escape
+
+    orch = _build_orchestrator(config)
+    cfg = orch.config
+    _require_capability(cfg, "calendar")
+    report = orch.whatif_invites(_filter_users(cfg, user), internal_domain or (), output)
+
+    _print_invite_report(report)
+    console.print(
+        f"Events that would mail someone are listed in {escape(str(output))} "
+        f"({report.total.events:,} row(s)).",
+        highlight=False,
+    )
+    if report.failed_users:
+        console.print(
+            f"[red]The calendars of {report.failed_users} user(s) could not be read to the end "
+            "(see the lines above), so the real numbers are higher than these."
+        )
+        raise typer.Exit(1)
+
+
+def _print_invite_report(report: InviteReport) -> None:
+    from rich import box
+    from rich.markup import escape
+    from rich.table import Table
+
+    from .invites import CANCELLATION, INVITATION, UPDATE
+
+    def numbers(c: InviteCounts) -> tuple[str, str, str, str]:
+        return f"{c.events:,}", f"{c.emails:,}", f"{c.internal:,}", f"{c.external:,}"
+
+    def table(first_column: str) -> Table:
+        t = Table(box=box.SIMPLE_HEAD)
+        t.add_column(first_column)
+        for name in ("Events", "Emails", "Internal", "External"):
+            t.add_column(name, justify="right")
+        return t
+
+    sent = report.by_kind[INVITATION]
+    console.print(
+        f"[bold]A calendar pass would send {sent.emails:,} invitation email(s), "
+        f"{sent.external:,} of them to external addresses.",
+        highlight=False,
+    )
+    console.print(
+        f"{report.events_read:,} event(s) read in the calendars of {len(report.by_user)} "
+        "user(s). One email is one attendee of one event; a meeting that is in several "
+        "migrated calendars is created, and sent, once for each of them.",
+        highlight=False,
+    )
+
+    kinds = table("What the pass does")
+    kinds.add_row("Creates an event with attendees: invitation", *numbers(sent))
+    later = report.by_kind[UPDATE].emails + report.by_kind[CANCELLATION].emails
+    if later:
+        kinds.add_row(
+            "Changes one occurrence of a series: update (at most)",
+            *numbers(report.by_kind[UPDATE]),
+        )
+        kinds.add_row(
+            "Deletes one occurrence of a series: cancellation (at most)",
+            *numbers(report.by_kind[CANCELLATION]),
+        )
+        kinds.add_row("Total", *numbers(report.total), style="bold")
+    console.print(kinds)
+    if later:
+        console.print(
+            "The invitations are certain: Graph sends them when the event is created. The "
+            "other two rows are upper bounds: the pass changes or deletes those occurrences "
+            "as the meeting's organizer, and Exchange decides which changes it announces.",
+            highlight=False,
+        )
+
+    shown = 20
+    busiest = sorted(report.by_user.items(), key=lambda kv: (-kv[1].emails, kv[0]))
+    if len(busiest) > 1:
+        users = table(
+            "User" if len(busiest) <= shown else f"User ({shown} of {len(busiest)}, most first)"
+        )
+        for name, counts in busiest[:shown]:
+            users.add_row(escape(name), *numbers(counts))
+        console.print(users)
+
+    if report.external_domains:
+        top = report.external_domains.most_common(10)
+        more = len(report.external_domains) - len(top)
+        console.print(
+            "External emails by domain: "
+            + escape(", ".join(f"{domain} {count:,}" for domain, count in top))
+            + (f", and {more:,} more domain(s)" if more > 0 else ""),
+            highlight=False,
+        )
+    own = ", ".join(sorted(report.internal_domains))
+    console.print(
+        "Counted as internal: the mapped accounts"
+        + (f" and every address in {escape(own)}" if own else " only (no mapping names a domain)")
+        + ". Name any other domain of your own with --internal-domain.",
+        highlight=False,
+    )
 
 
 @app.command("record-accounts")
