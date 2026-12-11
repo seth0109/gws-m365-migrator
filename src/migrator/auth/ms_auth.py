@@ -94,11 +94,15 @@ class MSTokenProvider:
             block = "source" if isinstance(cfg, Microsoft365SourceConfig) else "destination"
             raise KeyFileError(f"{block}.{exc}") from exc.__cause__
 
-    def get_token(self) -> str:
+    def get_token(self, scope: str | None = None) -> str:
+        """An app-only token for Graph, or — when `scope` names one, e.g.
+        "https://contoso-admin.sharepoint.com/.default" — for another resource
+        of the same tenant. MSAL caches each resource's token separately."""
+        scopes = [scope] if scope else self._scope
         with self._lock:
-            result = self._app.acquire_token_silent(self._scope, account=None)
+            result = self._app.acquire_token_silent(scopes, account=None)
             if not result:
-                result = self._app.acquire_token_for_client(self._scope)
+                result = self._app.acquire_token_for_client(scopes)
             if "access_token" not in result:
                 raise TokenError(
                     f"Failed to acquire MS token: {result.get('error_description', result)}"

@@ -64,6 +64,7 @@ Create an app registration in the **destination** tenant, upload a certificate, 
 | `Calendars.ReadWrite` | `calendar` |
 | `Files.ReadWrite.All` | `files` (OneDrive) |
 | `Sites.ReadWrite.All` + `Group.ReadWrite.All` | `shared-drives` / `sharepoint` (site provisioning) |
+| `Sites.Read.All`, plus **SharePoint** (not Graph) `Sites.FullControl.All` + `User.ReadWrite.All` | Optional, `files`: lets the tool create a OneDrive that does not exist yet (see [Behaviour to know](#behaviour-to-know)) |
 
 **Certificate.** The tool authenticates with a PEM **private key** plus the certificate's SHA-1 thumbprint. One way to make the pair:
 
@@ -119,6 +120,7 @@ Settings worth a look after scaffolding:
 
 - `destination.cloud` (and `source.cloud` for a `microsoft365` source) — `global` by default; `gcc_high` for GCC High.
 - `users[].mailbox_type` — `shared` for shared mailboxes.
+- `users[].previous_source_id` — the earlier `source_id` of an account renamed since it was first migrated; see [Domain cutover](#domain-cutover-renamed-accounts).
 - `workloads.<name>.enabled` / `concurrency` — turn workloads off or tune parallelism (default 2–4 per workload).
 - `workloads.mail.import_mode` — `json` (default) lands mail as normal, non-draft messages with the original dates; `mime` is byte-perfect but Graph imports it as drafts dated today.
 - `rate_limits.*` — lower these if the destination throttles you.
@@ -167,6 +169,32 @@ users:
 - **Mail, contacts, and calendar** migrate exactly as for a user. The app permissions already cover shared mailboxes, unless an Exchange application access policy restricts the app to specific mailboxes; in that case add the shared mailbox to its scope.
 - **Files are skipped** for the mapping, with a warning in the log. A shared mailbox has no license and therefore no OneDrive. If the source account behind it owns Drive files, they stay at the source; move them through a regular user mapping or a Shared Drive → SharePoint mapping.
 - An unlicensed shared mailbox is capped at 50 GB by Exchange Online. Check the size of the source mailbox before migrating into one.
+
+## Domain cutover: renamed accounts
+
+When the domain moves from the source tenant to the destination, every account gets a new sign-in name on both sides and `users[]` has to follow. Everything the tool knows about a mapping (what was migrated, where it went, where the next delta starts) is filed under its `source_id`, so a renamed source account has to be tied to its earlier name. Otherwise it looks like an account that was never migrated: a delta finds no cursor, and a full pass imports the whole mailbox a second time.
+
+1. **Before the cutover**, with the names as they were, run `migrator delta` once more. Besides bringing the destination up to date, with a Microsoft 365 source this records each account's directory object id, which a rename does not change. Copy `migration_state.db` somewhere safe.
+2. **Cut over**, then edit `users[]`: the new `source_id`, the new `dest_id`, and `previous_source_id` set to the `source_id` the earlier passes ran with.
+
+   ```yaml
+   users:
+     - source_id: alice@contoso-old.onmicrosoft.com   # the source account's name now
+       dest_id: alice@contoso.com                     # the destination account's name now
+       previous_source_id: alice@contoso.com          # source_id during the earlier passes
+   ```
+
+   In a mapping CSV it is a `previous_source_id` column (leave the cell blank for an account that was not renamed).
+3. **Run `migrator delta`.** For each renamed user the first run logs `… is the account migrated as …` and carries on from the earlier cursors; later runs have nothing left to re-file. Leave `previous_source_id` in the config.
+
+What to know:
+
+- **`dest_id` needs no link.** Nothing is filed under it; edit it and run.
+- **Microsoft 365 source:** an account that step 1 saw is recognised by its object id even without `previous_source_id`. Set it anyway: it does not depend on step 1 having been run with this version of the tool, and it is the only link there is for a Google or IMAP source.
+- **If the link is missing**, a delta is refused for that user (exit 1) with a message naming `previous_source_id`. Do not answer it with a full pass under the new name.
+- **If a full pass has already run under the new name**, the two cannot be merged: the user is skipped with one line saying so. Restore the copy of `migration_state.db` from step 1, or drop `previous_source_id` to carry on under the new name alone.
+- A new mapping from the same source account to a *different* destination account is treated as a new migration, not a rename.
+- Not yet checked against a live tenant: that the ids recorded for migrated items and the OneDrive delta cursor stay valid after the rename. Run the delta for one renamed pilot user (`-u <new source_id>`) before the rest.
 
 ---
 
@@ -253,6 +281,8 @@ Per-user commands take `--user/-u <source_id>`; `--user` that matches no configu
 ### Behaviour to know
 
 - **Progress.** A per-user command shows one line for each user being migrated: a bar with items done / expected, the percentage, the current rate and the estimated time left. That needs the source to say how many items to expect, which it can for mail, contacts and calendar from a Microsoft 365 source and for contacts and calendar from Google. Where it cannot (files from any source; Gmail and IMAP mail) the line is a running count without a percentage. The expected total is an estimate, marked `~`: for mail it is the sum of the folders' item counts, so a mailbox can finish a little short of it or run a little past it. `validate` has the actual counts. An item is counted when the tool is finished with it, and that includes items skipped because an earlier run migrated them, so a re-run moves quickly through what is already done. Each user's position is also written to the log every 5 minutes, or every minute when the output is piped or redirected (`nohup`, `> file`), where no bar is drawn.
+- **Accounts are checked first.** Before a user's job starts, the tool looks up the destination account (and, for mail, contacts and calendar, that it has a mailbox) and, with a Microsoft 365 source, the source account. An account that is not there is skipped with one line naming it and any similar sign-in names in that tenant; the other users still run, and the run exits 1. `dest_id` must be the account's sign-in name (userPrincipalName) or object id, and the account and its mailbox must already exist: the tool does not create them.
+- **OneDrives that do not exist yet.** A OneDrive is created the first time its owner opens it, so in a new tenant most accounts have none. When `files` finds an account without one it asks SharePoint to create it (the request `Request-SPOPersonalSite` makes), waits about 2.5 minutes for it to come online, and carries on. SharePoint creates it in the background, usually within minutes and occasionally much later: an account whose OneDrive is not online in time is skipped with one line, and running `files` again picks it up. The request needs the optional permissions in the table above (under **SharePoint** in the app's API permissions, not Microsoft Graph) and certificate sign-in, because SharePoint rejects app tokens obtained with a `client_secret`. Without them the run says once what SharePoint answered and what to grant; you can instead create the OneDrives yourself with `Request-SPOPersonalSite` or by having each user open OneDrive once. Microsoft does not document this request for app-only use and some tenants are reported to refuse it, so check it on a pilot user. An account needs a license that includes OneDrive either way.
 - **Exit codes.** Migration commands exit 1 when the run left anything behind: a failed user run or any item that ended `failed`. Safe for scripted cutovers.
 - **Retries.** Re-run the same full command. Done items are skipped and failed items retried; with a Microsoft 365 source a re-run lists the mailbox but downloads only what it still has to import. A run that ends cleanly but leaves items failed from earlier runs says so.
 - **Delta needs a finished full pass.** The first full pass of each workload stores a sync cursor; `delta` starts from it. A delta for a user or workload with no cursor is reported as a failed run (exit 1), never skipped quietly. Items that fail during a delta hold its cursor, so the next delta retries them; items that failed in the first full pass are retried by re-running the full command.

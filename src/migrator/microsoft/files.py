@@ -6,17 +6,26 @@ from urllib.parse import quote
 
 import httpx
 
+from ..config import Microsoft365DestinationConfig
+from .accounts import AccountNotReady, describe_tenant
 from .graph_client import GraphClient
+from .onedrive import REQUIREMENTS, OneDriveRequestRefused, request_onedrive
 
 log = logging.getLogger(__name__)
 
 # Chunk size must be a multiple of 320 KiB; use 10 MiB
 _CHUNK_SIZE = 10 * 1024 * 1024
 
-# OneDrive ("mysite") is provisioned lazily — the first GET of /users/{id}/drive
-# 404s with "mysite not found" but queues provisioning, which then takes seconds
-# to a minute or two. Poll until it materializes before giving up.
+# A OneDrive ("mysite") that was never opened does not exist: /users/{id}/drive
+# 404s with "mysite not found". Once its creation is requested it comes online
+# in seconds to a few minutes (occasionally much later), so poll for a while
+# before giving the account up for this run.
 _PROVISION_WAITS = (0, 5, 10, 20, 30, 30, 30, 30)  # ~2.5 min total
+
+_NO_ONEDRIVE_AT_ALL = (
+    "A shared mailbox has no OneDrive at all: set mailbox_type: shared on its users[] "
+    "entry so the files workload skips it."
+)
 
 
 def _is_mysite_missing(resp: httpx.Response) -> bool:
@@ -28,38 +37,81 @@ def _is_mysite_missing(resp: httpx.Response) -> bool:
     return "mysite" in text or "resourcenotfound" in text
 
 
-def ensure_onedrive(gc: GraphClient, ms_user_id: str) -> None:
-    """Ensure the user's OneDrive exists, triggering + waiting for provisioning.
+def ensure_onedrive(
+    gc: GraphClient,
+    ms_user_id: str,
+    sign_in_name: str,
+    tenant: Microsoft365DestinationConfig,
+) -> None:
+    """Return once the account's OneDrive exists, asking SharePoint to create
+    it when it does not.
 
-    The first GET of /users/{id}/drive both resolves the drive and (for an
-    unprovisioned user) queues its creation, returning 404 "User's mysite not
-    found" until it comes online. Poll across _PROVISION_WAITS, returning as soon
-    as the drive resolves. Raises a clear, actionable error if it never appears so
-    the failure isn't an opaque mid-stream 404 on the first file write."""
+    `GET /users/{id}/drive` answers 404 "User's mysite not found" for an account
+    whose OneDrive was never created. With app-only auth that request creates
+    nothing (Graph provisions on it for delegated sign-ins only), so the first
+    404 is followed by one request to SharePoint (`onedrive.request_onedrive`,
+    by sign-in name) and the drive is then polled across _PROVISION_WAITS. The
+    poll runs even when SharePoint refused the request: the tenant may be being
+    provisioned by other means.
+
+    A drive that is still missing raises `AccountNotReady` — one log line per
+    user and the explanation once per run, instead of an opaque 404 on the
+    first upload. Any other error is raised as it is."""
+    refused: str | None = None
     for attempt, delay in enumerate(_PROVISION_WAITS, start=1):
         if delay:
             time.sleep(delay)
         try:
             gc.get(
-                f"/users/{ms_user_id}/drive", params={"$select": "id"}, user_key=ms_user_id
+                f"/users/{ms_user_id}/drive",
+                params={"$select": "id"},
+                user_key=ms_user_id,
+                quiet_statuses=(404,),  # the expected answer while there is no drive
             )
             return
         except httpx.HTTPStatusError as exc:
             if not _is_mysite_missing(exc.response):
+                if exc.response.status_code == 404:  # quietened above: keep the reason
+                    log.error("Graph GET /users/%s/drive -> 404: %s", ms_user_id, exc.response.text)
                 raise
-            log.warning(
-                "OneDrive for %s not provisioned yet — waiting for provisioning "
-                "(attempt %d/%d)",
-                ms_user_id,
-                attempt,
-                len(_PROVISION_WAITS),
+        if attempt > 1:
+            log.info(
+                "Still no OneDrive for %s (check %d of %d)",
+                sign_in_name, attempt, len(_PROVISION_WAITS),
             )
-    raise RuntimeError(
-        f"OneDrive for user {ms_user_id} is not provisioned and did not come online "
-        "within the wait window. Pre-provision it (SharePoint admin: "
-        "Request-SPOPersonalSite, or have the user sign in to OneDrive once) and re-run. "
-        "If this destination is a shared mailbox it has no OneDrive at all — set "
-        "mailbox_type: shared on its users[] entry so the files workload skips it."
+            continue
+        try:
+            host = request_onedrive(gc, sign_in_name)
+            log.info(
+                "%s has no OneDrive yet — asked %s to create it; waiting for it to come online",
+                sign_in_name, host,
+            )
+        except OneDriveRequestRefused as exc:
+            refused = str(exc).rstrip(".")  # it is quoted mid-sentence below
+            log.warning(
+                "%s has no OneDrive and one could not be requested (%s) — waiting in case "
+                "it is already being created",
+                sign_in_name, refused,
+            )
+
+    if refused is None:
+        raise AccountNotReady(
+            "destination",
+            f"the OneDrive of '{sign_in_name}' was requested but is not online yet",
+            describe_tenant(gc, tenant),
+            "SharePoint creates a requested OneDrive in the background: usually within "
+            "minutes, occasionally much later. Run the files workload again for these "
+            "users; nothing that was already migrated is repeated. One that never appears "
+            "means the account has no license that includes OneDrive or is blocked from "
+            f"signing in. {_NO_ONEDRIVE_AT_ALL}",
+        )
+    raise AccountNotReady(
+        "destination",
+        f"'{sign_in_name}' has no OneDrive",
+        describe_tenant(gc, tenant),
+        f"The tool could not request one: {refused}. To let it, {REQUIREMENTS}. Or create "
+        "the OneDrives first (Request-SPOPersonalSite in the SharePoint Online Management "
+        f"Shell, or each user opening OneDrive once) and run again. {_NO_ONEDRIVE_AT_ALL}",
     )
 
 

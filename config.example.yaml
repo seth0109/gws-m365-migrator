@@ -104,6 +104,14 @@ users:
   #   dest_id: info@yourtenant.onmicrosoft.com
   #   mailbox_type: shared
   #
+  # Account renamed since it was first migrated (a domain cutover renames every
+  # account): give both current names, and the source_id the earlier passes ran
+  # with as previous_source_id. State is filed under source_id, so without the
+  # link a delta finds no cursor and a full pass imports everything again.
+  # - source_id: dave@yourdomain-old.onmicrosoft.com
+  #   dest_id: dave@yourdomain.com
+  #   previous_source_id: dave@yourdomain.com
+  #
   # IMAP source only - per-user login. Omit imap_user when it equals source_id.
   # Prefer imap_password_env (name of an environment variable holding the
   # password) so no secret is stored in this file; imap_password is inline and

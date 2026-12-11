@@ -184,6 +184,19 @@ class BaseSource:
         """
         return self._cursors.get(key)
 
+    def check_account(self, user: UserMapping) -> None:  # noqa: B027 - optional override
+        """Raise `microsoft.accounts.AccountNotReady` when `user.source_id` cannot
+        be read from this source. Called once per user before the job starts, so
+        a mistyped account is one line rather than a failure inside a listing.
+        No-op for sources that have no cheap way to tell."""
+
+    def account_id(self, user: UserMapping) -> str | None:
+        """An id of `user`'s source account that stays the same when the account
+        is renamed (a directory object id), once `check_account` has run; None
+        for a source that has none. It is what lets a mapping whose `source_id`
+        changed be recognised as already migrated (`state/accounts.py`)."""
+        return None
+
     def close(self) -> None:  # noqa: B027 - optional override
         """Release any connections/clients. No-op by default."""
 

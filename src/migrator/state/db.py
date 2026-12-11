@@ -6,11 +6,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from sqlalchemy import String, create_engine, event, func, literal, select
+from sqlalchemy import String, create_engine, delete, event, func, literal, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, sessionmaker
 
-from .models import Base, FolderMap, ItemMap, SyncCursor
+from .models import AccountLink, Base, FolderMap, ItemMap, JobRun, SyncCursor
 
 _engine = None
 _SessionFactory = None
@@ -238,3 +238,94 @@ def save_cursor(session: Session, user_email: str, workload: str, cursor_value: 
         set_={"cursor_value": stmt.excluded.cursor_value, "updated_at": func.now()},
     )
     session.execute(stmt)
+
+
+# ── a mapping's state as a whole (renamed accounts) ───────────────────────────
+
+# What a pass leaves behind for a mapping. JobRun is only a log of runs: a row
+# there does not mean anything was migrated.
+_STATE_TABLES = (ItemMap, FolderMap, SyncCursor)
+
+
+class StateConflict(RuntimeError):
+    """State cannot be re-filed under a name that already has state of its own."""
+
+
+def has_state(session: Session, user_email: str) -> bool:
+    """True when a pass has recorded anything under exactly this name."""
+    return any(
+        session.execute(
+            select(table.id).where(table.user_email == user_email).limit(1)
+        ).first()
+        for table in _STATE_TABLES
+    )
+
+
+def state_key(session: Session, name: str) -> str | None:
+    """The spelling state is filed under for `name`, or None when there is none.
+
+    Sign-in names are not case-sensitive but the `user_email` columns are, and
+    the name is typed by hand a second time when an account is linked to its
+    earlier one."""
+    found: set[str] = set()
+    for table in _STATE_TABLES:
+        found.update(
+            session.execute(
+                select(table.user_email)
+                .where(func.lower(table.user_email) == name.lower())
+                .distinct()
+            ).scalars()
+        )
+    if name in found:
+        return name
+    return found.pop() if len(found) == 1 else None
+
+
+def rename_user(session: Session, old: str, new: str) -> int:
+    """Re-file everything recorded under `old` under `new`; returns how many
+    state rows moved. Raises StateConflict — moving nothing — when `new` already
+    has state: two passes over one account cannot be merged."""
+    if has_state(session, new):
+        raise StateConflict(
+            f"state is recorded under both '{old}' and '{new}', so the earlier migration "
+            f"cannot be continued under '{new}': a pass has already run under that name. "
+            "Remove previous_source_id to carry on under the new name alone, or restore "
+            "the state database from before that pass."
+        )
+    moved = 0
+    for table in _STATE_TABLES:
+        moved += session.execute(
+            select(func.count()).select_from(table).where(table.user_email == old)
+        ).scalar_one()
+    for model in (*_STATE_TABLES, JobRun):
+        values: dict[str, Any] = {"user_email": new}
+        if "updated_at" in model.__table__.c:
+            # Not a change to the item: an UPDATE would otherwise stamp every row
+            # "now" (Column.onupdate), and the CLI would count the old failures
+            # among them as failures of this run.
+            values["updated_at"] = model.__table__.c.updated_at
+        session.execute(update(model).where(model.user_email == old).values(**values))
+    session.execute(delete(AccountLink).where(AccountLink.user_email == old))
+    return moved
+
+
+def record_account(
+    session: Session, user_email: str, source_account_id: str | None, dest_account_id: str | None
+) -> None:
+    """Remember the directory object ids a mapping's accounts resolved to."""
+    session.merge(
+        AccountLink(
+            user_email=user_email,
+            source_account_id=source_account_id,
+            dest_account_id=dest_account_id,
+        )
+    )
+
+
+def accounts_recorded_for(session: Session, source_account_id: str) -> list[AccountLink]:
+    """Every mapping name this source account has been run under."""
+    return list(
+        session.execute(
+            select(AccountLink).where(AccountLink.source_account_id == source_account_id)
+        ).scalars()
+    )

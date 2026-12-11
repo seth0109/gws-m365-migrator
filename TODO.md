@@ -4,6 +4,61 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 renamed accounts / domain cutover)
+
+- **An account renamed between two passes continues its migration.** State is
+  keyed by `source_id`, so editing it (a domain cutover renames every source
+  account) left the mapping with no cursor and no record of what was migrated:
+  a delta refused, a full pass would have imported everything again. Before a
+  user's job the orchestrator now re-files the earlier name's state under the
+  current `source_id` (`state/accounts.py`, `db.rename_user`). The earlier name
+  is `users[].previous_source_id` (any source; CSV column too), or — Microsoft
+  365 source — found through the account's Entra object id, which every run
+  now records (`AccountLink`) and a rename does not change. `dest_id` needs no
+  link. A `NoDeltaCursor` now says to set `previous_source_id` rather than
+  only suggesting a full pass. **Unverified against a live tenant:** that the
+  destination item ids recorded for delta updates and the OneDrive delta link
+  are still accepted after the sign-in names change — run the delta for one
+  renamed pilot user first.
+
+## Recently completed (2026-12-11 OneDrive provisioning)
+
+- **A OneDrive that does not exist yet is requested, not just waited for.**
+  `ensure_onedrive` polled `GET /users/{id}/drive` on the belief that the
+  request queues provisioning. Microsoft documents that only for delegated
+  sign-ins; with app-only tokens nothing was ever created, so every account
+  that had never opened OneDrive timed out after ~2.5 min. On the first 404
+  the files job now asks the tenant's SharePoint admin site to create the
+  drive (`microsoft/onedrive.py`: `CreatePersonalSiteEnqueueBulk`, the call
+  behind `Request-SPOPersonalSite`, with a SharePoint-audience token from
+  `GraphClient.token_for`) and then polls as before. Needs, on the
+  destination app: SharePoint `Sites.FullControl.All` + `User.ReadWrite.All`,
+  Graph `Sites.Read.All`, certificate sign-in. A refusal is reported, never
+  raised; an account still without a drive is `AccountNotReady` (one line per
+  user, the explanation once) instead of a traceback per user.
+  **Unverified against a live tenant:** Microsoft does not document this call
+  for app-only tokens and some tenants are reported to refuse it — run one
+  pilot user before relying on it, and check that `GET /sites/root` is
+  readable with the permissions the app holds.
+
+## Recently completed (2026-11-20 account check before each job)
+
+- **A mapping whose account is not there is one line, not a stack trace.**
+  A run over 22 users whose destination accounts did not exist yet ended in
+  22 tracebacks from the job's first `GET /users/{dest_id}`. `_run_user` now
+  checks both ends of the mapping before the job starts
+  (`microsoft/accounts.py`, shared with `smoke-test`): the destination
+  account must resolve and, for mail / contacts / calendar, answer a
+  mailbox call; a Microsoft 365 source resolves `source_id`
+  (`BaseSource.check_account`, a no-op for Google and IMAP). A failure is
+  `AccountNotReady`: one log line per user with similar sign-in names from
+  that tenant, the explanation once after the run, the user counted as a
+  failed run, and the other users still migrate. The mailbox check matters
+  because system folders resolve without a request: an unlicensed account
+  would otherwise have its whole source mailbox read and every message
+  failed one by one. Unverified against a live tenant: that an account
+  without a mailbox answers 404 to `GET /mailFolders` in GCC High.
+
 ## Recently completed (2026-11-20 progress display)
 
 - **Per-user progress instead of a spinner.** `Orchestrator.run_workload` draws
@@ -275,6 +330,15 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
   Only the M365 connector uses the lazy `SourceMessage.load_mime`.
   **Change adds:** the same for `connectors/google.py` and `connectors/imap.py`.
 
+- **Renames are not linked for the tenant-level flows.** `shared-drives` files
+  its state under the Workspace `admin_email`; if that address changes, the
+  drives' state is orphaned and a re-run uploads every file again (as
+  "name (1)" for large files). `sharepoint` uses a fixed key and is not
+  affected. Also: `--user` only matches the current `source_id`, and
+  `validate` shows a renamed account under its old name until the first run
+  after the config edit. **Change adds:** a `previous_admin_email` (or keying
+  shared-drive state by drive id alone), and applying the links in `validate`.
+
 - **Tenant-level flows still skip quietly without a cursor.** `shared-drives
   --delta` / `sharepoint --delta` warn and continue (exit 0) for a drive or
   site with no cursor, and still gate cursor seeding on zero failures.
@@ -366,6 +430,16 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
   licensed, and is provisioned before a `run-all`.
 
 ## Open — Reliability / scale
+
+- **OneDrives are requested one user at a time.** Each account without a
+  OneDrive is requested when its own files job starts, and that worker then
+  waits up to ~2.5 min. In a new tenant where nobody has one, a first `files`
+  run spends most of its time waiting and may still skip accounts whose drive
+  was not online in time (a re-run picks them up). **Change adds:** one bulk
+  request (the call takes 200 sign-in names) for every target account before
+  the pool starts — in `run-all`, before contacts and calendar, so the drives
+  are there by the time files runs — and no re-request for an account already
+  asked for in the last few minutes.
 
 - **Files are fully buffered in memory.** `fetch_file` returns full `bytes`.
   **Change adds:** streaming download→upload.

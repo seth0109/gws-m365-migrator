@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 import typer
 
 from migrator.cli import _filter_users
 from migrator.config import Config
 from migrator.context import JobContext
+from migrator.microsoft import graph_client
 from migrator.orchestrator import Orchestrator
 
 
@@ -57,8 +59,12 @@ def test_delta_without_a_cursor_counts_as_a_failed_run_without_a_traceback(
         def get_token(self) -> str:
             return "tok"
 
-    # A delta builds the destination client; keep MSAL (network) out of it.
+    # A delta builds the destination client and checks the account is there;
+    # keep MSAL and the network out of it.
     monkeypatch.setattr(MSTokenProvider, "from_config", classmethod(lambda cls, cfg: _Tokens()))
+    real_client = httpx.Client
+    account = httpx.MockTransport(lambda req: httpx.Response(200, json={"id": "D1", "value": []}))
+    monkeypatch.setattr(graph_client.httpx, "Client", lambda **_kw: real_client(transport=account))
     orch = Orchestrator(_config(tmp_path))
 
     def job(ctx: JobContext) -> None:

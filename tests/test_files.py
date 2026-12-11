@@ -1,8 +1,10 @@
 """Tests for the OneDrive/SharePoint files writer.
 
-Provisioning: a destination user's OneDrive is created lazily, so
-/users/{id}/drive 404s with "User's mysite not found" until it comes online.
-ensure_onedrive must trigger + wait for provisioning and fail clearly.
+Provisioning: a destination user's OneDrive does not exist until it is opened
+or requested, so /users/{id}/drive 404s with "User's mysite not found".
+ensure_onedrive must ask SharePoint to create it (once, and only when it is
+missing), wait for it, and report an account that still has none in a way the
+orchestrator can log as one line (tests/test_onedrive.py covers the request).
 
 Folders: Graph's /children endpoint does not support $filter, so ensure_folder
 must paginate and match client-side (case-insensitively) and recover from a 409
@@ -16,7 +18,10 @@ from typing import Any
 import httpx
 import pytest
 
+from migrator.config import Microsoft365DestinationConfig
+from migrator.microsoft.accounts import AccountNotReady
 from migrator.microsoft.files import (
+    _PROVISION_WAITS,
     _is_mysite_missing,
     ensure_folder,
     ensure_onedrive,
@@ -44,19 +49,48 @@ def test_is_mysite_missing_ignores_non_404() -> None:
     assert _is_mysite_missing(_resp(403, "mysite")) is False
 
 
-class _FakeGC:
-    """Minimal stand-in: raises a mysite-404 for the first `fail_times` GETs."""
+_TENANT = Microsoft365DestinationConfig(tenant_id="dst-tenant", client_id="c", client_secret="s")
+_ENQUEUE_URL = (
+    "https://contoso-admin.sharepoint.com/_api/SP.UserProfiles.ProfileLoader"
+    ".GetProfileLoader/CreatePersonalSiteEnqueueBulk"
+)
 
-    def __init__(self, fail_times: int) -> None:
+
+class _FakeGC:
+    """A destination whose OneDrive answers a mysite-404 to the first
+    `fail_times` checks, and whose SharePoint admin site takes a request to
+    create one — or, with `refuse`, turns it down with that status."""
+
+    base_url = "https://graph.microsoft.com/v1.0"
+
+    def __init__(self, fail_times: int, refuse: int | None = None) -> None:
         self.fail_times = fail_times
-        self.calls = 0
+        self.refuse = refuse
+        self.checks = 0
+        self.requests: list[tuple[str, Any, str]] = []  # (url, body, Authorization)
 
     def get(self, path: str, **kwargs: object) -> dict[str, str]:
-        self.calls += 1
-        if self.calls <= self.fail_times:
+        if path == "/sites/root":
+            return {"webUrl": "https://contoso.sharepoint.com"}
+        self.checks += 1
+        if self.checks <= self.fail_times:
             body = '{"error":{"code":"ResourceNotFound","message":"User\'s mysite not found."}}'
             raise _status_error(404, body)
         return {"id": "drive-id"}
+
+    def token_for(self, scope: str) -> str:
+        return f"token for {scope}"
+
+    def post(self, url: str, **kwargs: Any) -> None:
+        self.requests.append((url, kwargs["json"], kwargs["headers"]["Authorization"]))
+        if self.refuse is not None:
+            raise _status_error(
+                self.refuse, '{"odata.error":{"message":{"value":"Access denied."}}}'
+            )
+
+
+def _ensure(gc: Any, name: str = "alice@contoso.com") -> None:
+    ensure_onedrive(gc, "user-id", name, _TENANT)
 
 
 @pytest.fixture(autouse=True)
@@ -65,37 +99,86 @@ def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("migrator.microsoft.files.time.sleep", lambda _s: None)
 
 
-def test_ensure_onedrive_returns_once_provisioned() -> None:
-    gc = _FakeGC(fail_times=2)  # 404 twice, then succeeds
-    ensure_onedrive(gc, "user-id")  # type: ignore[arg-type]
-    assert gc.calls == 3
-
-
-def test_ensure_onedrive_succeeds_immediately() -> None:
+def test_an_existing_onedrive_is_one_request_and_asks_sharepoint_for_nothing() -> None:
     gc = _FakeGC(fail_times=0)
-    ensure_onedrive(gc, "user-id")  # type: ignore[arg-type]
-    assert gc.calls == 1
+    _ensure(gc)
+    assert gc.checks == 1 and gc.requests == []
 
 
-def test_ensure_onedrive_raises_clear_error_if_never_provisioned() -> None:
+def test_a_missing_onedrive_is_requested_once_and_then_waited_for() -> None:
+    gc = _FakeGC(fail_times=2)  # 404 twice, then online
+    _ensure(gc)
+    assert gc.checks == 3
+    # One request, by sign-in name, with a token whose audience is the admin site.
+    assert gc.requests == [(
+        _ENQUEUE_URL,
+        {"emailIDs": ["alice@contoso.com"]},
+        "Bearer token for https://contoso-admin.sharepoint.com/.default",
+    )]
+
+
+def test_a_requested_onedrive_that_is_not_online_in_time_is_for_a_re_run() -> None:
     gc = _FakeGC(fail_times=999)
-    with pytest.raises(RuntimeError, match="not provisioned"):
-        ensure_onedrive(gc, "user-id")  # type: ignore[arg-type]
+    with pytest.raises(AccountNotReady) as err:
+        _ensure(gc)
+    assert gc.checks == len(_PROVISION_WAITS) and len(gc.requests) == 1
+    assert err.value.side == "destination"
+    assert err.value.brief == (
+        "the OneDrive of 'alice@contoso.com' was requested but is not online yet."
+    )
+    assert err.value.remedy.startswith(
+        "Destination tenant dst-tenant (global cloud, https://graph.microsoft.com/v1.0): "
+        "SharePoint creates a requested OneDrive in the background"
+    )
+    assert "Run the files workload again" in err.value.remedy
 
 
-def test_never_provisioned_error_points_at_the_shared_mailbox_setting() -> None:
+def test_a_refused_request_still_waits_for_a_onedrive_created_by_other_means() -> None:
+    gc = _FakeGC(fail_times=2, refuse=403)
+    _ensure(gc)  # e.g. an admin ran Request-SPOPersonalSite a moment ago
+    assert gc.checks == 3 and len(gc.requests) == 1  # asked once, not once per check
+
+
+def test_a_refused_request_says_what_sharepoint_answered_and_what_to_grant() -> None:
+    with pytest.raises(AccountNotReady) as err:
+        _ensure(_FakeGC(fail_times=999, refuse=403))
+    assert err.value.brief == "'alice@contoso.com' has no OneDrive."
+    remedy = err.value.remedy
+    assert "contoso-admin.sharepoint.com answered 403: Access denied." in remedy
+    assert "Sites.FullControl.All and User.ReadWrite.All" in remedy
+    assert "certificate sign-in" in remedy
+    assert "Request-SPOPersonalSite" in remedy  # the way to do it by hand
+
+
+@pytest.mark.parametrize("refuse", [None, 403])
+def test_the_explanation_is_the_same_for_every_user_so_a_run_gives_it_once(
+    refuse: int | None,
+) -> None:
+    remedies = set()
+    for name in ("alice@contoso.com", "bob@contoso.com"):
+        with pytest.raises(AccountNotReady) as err:
+            _ensure(_FakeGC(fail_times=999, refuse=refuse), name)
+        assert name in err.value.brief
+        remedies.add(err.value.remedy)
+    assert len(remedies) == 1
+
+
+@pytest.mark.parametrize("refuse", [None, 403])
+def test_a_missing_onedrive_points_at_the_shared_mailbox_setting(refuse: int | None) -> None:
     # The usual cause of a OneDrive that never appears is an unflagged shared mailbox.
-    with pytest.raises(RuntimeError, match="mailbox_type: shared"):
-        ensure_onedrive(_FakeGC(fail_times=999), "user-id")  # type: ignore[arg-type]
+    with pytest.raises(AccountNotReady, match="mailbox_type: shared"):
+        _ensure(_FakeGC(fail_times=999, refuse=refuse))
 
 
 def test_ensure_onedrive_reraises_unrelated_errors() -> None:
-    class _BadGC:
+    class _BadGC(_FakeGC):
         def get(self, path: str, **kwargs: object) -> dict[str, str]:
             raise _status_error(403, "Forbidden")
 
+    gc = _BadGC(fail_times=0)
     with pytest.raises(httpx.HTTPStatusError):
-        ensure_onedrive(_BadGC(), "user-id")  # type: ignore[arg-type]
+        _ensure(gc)
+    assert gc.requests == []  # a drive that cannot be read is not a drive to create
 
 
 class _DriveGC:

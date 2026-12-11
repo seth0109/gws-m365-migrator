@@ -95,13 +95,17 @@ def run_files(ctx: JobContext) -> None:
     # A delta with no seeded cursor raises here, before any destination call.
     since = delta_since(ctx, "files", "files", "files")
 
-    ms_user = gc.get(f"/users/{user.dest_id}", params={"$select": "id"})
+    ms_user = gc.get(f"/users/{user.dest_id}", params={"$select": "id,userPrincipalName"})
     ms_user_id: str = ms_user["id"]
 
-    # OneDrive is provisioned lazily; make sure it exists before writing files so
-    # an unprovisioned mailbox fails fast with a clear message rather than an
-    # opaque 404 on the first upload. Skips just this user (orchestrator continues).
-    ensure_onedrive(gc, ms_user_id)
+    # A OneDrive exists only once it was opened or requested. Make sure it is
+    # there before writing files — asking SharePoint to create it when it is not
+    # (by sign-in name, which dest_id need not be) — so an account without one
+    # is skipped with a clear line instead of an opaque 404 on the first upload.
+    # Skips just this user (orchestrator continues).
+    ensure_onedrive(
+        gc, ms_user_id, ms_user.get("userPrincipalName") or user.dest_id, ctx.config.destination
+    )
 
     drive_root = f"users/{ms_user_id}/drive"  # personal files → OneDrive
 

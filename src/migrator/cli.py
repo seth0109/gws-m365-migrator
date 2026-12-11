@@ -3,21 +3,16 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import httpx
 import typer
 from rich.console import Console
 from rich.logging import RichHandler
 
-from .config import (
-    Config,
-    Microsoft365DestinationConfig,
-    Microsoft365SourceConfig,
-    UserMapping,
-    load_config,
-)
+from .config import Config, UserMapping, load_config
 from .connectors.factory import source_capabilities
+from .microsoft.accounts import AccountNotReady, resolve_account
 from .microsoft.graph_client import GraphClient
 from .orchestrator import JobFn, Orchestrator
 from .state.db import count_failed_items_since, session_scope
@@ -475,7 +470,7 @@ def smoke_test(
             probe(cfg, pilot)
         except KeyFileError as exc:  # already names its tenant block
             finding = str(exc)
-        except (TokenError, _SmokeFinding) as exc:
+        except (TokenError, AccountNotReady) as exc:
             finding = f"{side}: {exc}"
         except httpx.HTTPStatusError as exc:
             finding = f"{side}: {_explain_graph_error(exc)}"
@@ -524,61 +519,11 @@ def _probe_source(cfg: Config, pilot: UserMapping) -> None:
         assert isinstance(cfg.source, Microsoft365SourceConfig)
         orch = Orchestrator(cfg)
         with orch.source_graph_client() as gc:
-            info = _resolve_pilot(gc, pilot.source_id, "source_id", cfg.source)
+            info = resolve_account(gc, pilot.source_id, "source_id", cfg.source)
             name = info.get("displayName", pilot.source_id)
             console.print(f"[green]M365 source OK — resolved {name}")
     else:
         console.print(f"[yellow]No source probe implemented for type '{stype}'")
-
-
-class _SmokeFinding(Exception):
-    """A problem the smoke test found; printed as one line, without a traceback."""
-
-
-def _resolve_pilot(
-    gc: GraphClient,
-    user_id: str,
-    field: str,
-    tenant: Microsoft365SourceConfig | Microsoft365DestinationConfig,
-) -> dict[str, Any]:
-    """GET /users/{id} for the pilot mapping. A 404 here is the commonest
-    first-run finding (the account is not in that tenant under that name), so it
-    is explained — with the sign-in names the tenant does have — not raised raw."""
-    try:
-        info: dict[str, Any] = gc.get(
-            f"/users/{user_id}",
-            params={"$select": "id,displayName,userPrincipalName"},
-            quiet_statuses=(404,),
-        )
-        return info
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code != 404:
-            raise
-        raise _SmokeFinding(
-            f"no user '{user_id}' in tenant {tenant.tenant_id} ({tenant.cloud} cloud, "
-            f"{gc.base_url}). users[].{field} must be the account's sign-in name "
-            "(userPrincipalName) or object id in that tenant — a mail alias does not "
-            "resolve — and the account must already exist: the tool does not create "
-            f"users or mailboxes.{_sign_in_name_hints(gc, user_id)}"
-        ) from exc
-
-
-def _sign_in_name_hints(gc: GraphClient, user_id: str) -> str:
-    """Sign-in names read from the tenant that may be the one that was meant."""
-
-    def names(**params: str) -> list[str]:
-        data = gc.get("/users", params={"$select": "userPrincipalName", "$top": "5", **params})
-        return [u["userPrincipalName"] for u in data.get("value", []) if u.get("userPrincipalName")]
-
-    local = user_id.split("@", 1)[0].replace("'", "''")  # OData string literal
-    try:
-        if local and (found := names(**{"$filter": f"startswith(userPrincipalName,'{local}')"})):
-            return f" Similar sign-in names there: {', '.join(found)}."
-        if found := names():
-            return f" Sign-in names in that tenant look like: {', '.join(found)}."
-    except httpx.HTTPError:
-        return ""
-    return " The app could not list any user in that tenant."
 
 
 def _explain_graph_error(exc: httpx.HTTPStatusError) -> str:
@@ -614,7 +559,7 @@ def _probe_destination(cfg: Config, pilot: UserMapping) -> None:
     tp = MSTokenProvider.from_config(cfg.destination)
     with GraphClient(tp) as gc:
         console.print(f"[dim]Destination cloud: {cfg.destination.cloud} ({gc.base_url})")
-        user_info = _resolve_pilot(gc, pilot.dest_id, "dest_id", cfg.destination)
+        user_info = resolve_account(gc, pilot.dest_id, "dest_id", cfg.destination)
         ms_id = user_info["id"]
         folder = gc.post(
             f"/users/{ms_id}/mailFolders", json={"displayName": "_migrator_smoke_test"}

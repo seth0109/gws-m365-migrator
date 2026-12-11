@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Annotated, Literal, NamedTuple
 
 import yaml
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 _GOOGLE_READONLY_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -178,6 +178,14 @@ class UserMapping(BaseModel):
         Literal["user", "shared"], BeforeValidator(normalize_token)
     ] = "user"
 
+    # What `source_id` was when earlier passes ran, if the account has been
+    # renamed at the source since (a domain cutover changes every sign-in name).
+    # Everything recorded about a mapping — what was migrated, where it went, the
+    # delta cursors — is filed under its source_id, so without this link a
+    # renamed account looks like one that was never migrated. The next run
+    # re-files that state under the current source_id (see state/accounts.py).
+    previous_source_id: str | None = None
+
     # IMAP source only — per-user credentials. Prefer imap_password_env (reads the
     # secret from an environment variable) over the inline imap_password.
     imap_user: str | None = None
@@ -271,6 +279,38 @@ class Config(BaseModel):
     sharepoint_sites: list[SharePointSiteMapping] = Field(default_factory=list)
     workloads: WorkloadsConfig = Field(default_factory=WorkloadsConfig)
     rate_limits: RateLimitsConfig = Field(default_factory=RateLimitsConfig)
+
+    @model_validator(mode="after")
+    def _renames_name_one_account_each(self) -> Config:
+        """A `previous_source_id` hands a mapping the state recorded under that
+        name, so it must be unambiguous whose state that is."""
+        current = {u.source_id.lower() for u in self.users}
+        claimed: dict[str, str] = {}
+        for u in self.users:
+            if not u.previous_source_id or not u.previous_source_id.strip():
+                u.previous_source_id = None
+                continue
+            u.previous_source_id = u.previous_source_id.strip()
+            if u.previous_source_id == u.source_id:
+                u.previous_source_id = None  # not renamed: a CSV column filled in for every row
+                continue
+            earlier = u.previous_source_id.lower()
+            if earlier == u.source_id.lower():
+                continue  # the same name in another spelling: its state is still re-filed
+            if earlier in current:
+                raise ValueError(
+                    f"users[]: previous_source_id '{u.previous_source_id}' of {u.source_id} is "
+                    "the source_id of another mapping, so what was migrated under it belongs "
+                    "to that mapping."
+                )
+            if earlier in claimed:
+                raise ValueError(
+                    f"users[]: previous_source_id '{u.previous_source_id}' is given for both "
+                    f"{claimed[earlier]} and {u.source_id}; an account's earlier migration "
+                    "can continue under one mapping only."
+                )
+            claimed[earlier] = u.source_id
+        return self
 
 
 def load_config(path: Path) -> Config:

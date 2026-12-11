@@ -40,7 +40,10 @@ def delta_since(ctx: JobContext, key: str, what: str, command: str) -> str | Non
     if not cursor:
         raise NoDeltaCursor(
             f"no sync cursor for {what} of {user}: no full pass has finished reading it, "
-            f"so a delta has nowhere to start. Run `migrator {command} --user {user}` first."
+            f"so a delta has nowhere to start. Run `migrator {command} --user {user}` first "
+            "— unless this account was already migrated under another source_id (renamed "
+            "since): then set users[].previous_source_id to that id instead, because a full "
+            "pass under the new name would import everything a second time."
         )
     return cursor
 

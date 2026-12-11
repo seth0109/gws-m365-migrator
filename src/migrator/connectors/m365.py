@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from ..config import Microsoft365SourceConfig, UserMapping
+from ..microsoft.accounts import resolve_account
 from ..microsoft.graph_client import GraphClient
 from .base import (
     BaseSource,
@@ -122,6 +123,16 @@ class M365Source(BaseSource):
         if self._gc is not None:
             self._gc.close()
             self._gc = None
+
+    def check_account(self, user: UserMapping) -> None:
+        info = resolve_account(
+            self._client(), user.source_id, "source_id", self.cfg, sample_names=False
+        )
+        self._user_ids[user.source_id] = info["id"]  # the lookup _uid would make
+
+    def account_id(self, user: UserMapping) -> str | None:
+        # The Entra object id: unchanged when the sign-in name is.
+        return self._user_ids.get(user.source_id)
 
     def _uid(self, user: UserMapping) -> str:
         if user.source_id not in self._user_ids:

@@ -352,7 +352,7 @@ def test_files_job_counts_a_deferred_item_once(tmp_path: Path, monkeypatch: Any)
     from migrator.workloads import files_job
 
     init_db(tmp_path / "state.db")
-    monkeypatch.setattr(files_job, "ensure_onedrive", lambda gc, uid: None)
+    monkeypatch.setattr(files_job, "ensure_onedrive", lambda *a, **k: None)
     monkeypatch.setattr(files_job, "ensure_folder", lambda *a, **k: "dest-folder")
     ctx = _ctx(_Source())
     run_files(ctx)

@@ -46,6 +46,9 @@ _CSV_ALIASES: dict[str, str] = {
     "imap_password_env": "imap_password_env",
     "mailbox_type": "mailbox_type",
     "mailbox": "mailbox_type",
+    "previous_source_id": "previous_source_id",
+    "previous_source": "previous_source_id",
+    "old_source_id": "previous_source_id",
 }
 
 

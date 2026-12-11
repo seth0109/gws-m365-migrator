@@ -124,6 +124,13 @@ class GraphClient:
             return path
         return f"{self._base}{path}"
 
+    def token_for(self, scope: str) -> str:
+        """An app-only token of this client's tenant for a resource other than
+        Graph (the SharePoint admin site). Graph requests never need it — the
+        client signs those itself; a caller passes this one in `headers`, since
+        an absolute URL outside the Graph root is sent without a token."""
+        return self._token_provider.get_token(scope)
+
     def _reset_transport(self) -> None:
         """Drop all pooled connections and start a fresh client.
 

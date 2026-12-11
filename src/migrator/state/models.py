@@ -56,6 +56,24 @@ class FolderMap(Base):
     dest_path: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class AccountLink(Base):
+    """The directory object ids a mapping's accounts had the last time it ran.
+
+    A sign-in name can change between two passes (a domain cutover renames
+    every account); the object id of the account never does. Recorded so that a
+    mapping whose `source_id` was edited is recognised as the account that was
+    already migrated, instead of being started from nothing."""
+
+    __tablename__ = "account_link"
+
+    user_email: Mapped[str] = mapped_column(String, primary_key=True)  # the mapping's source_id
+    source_account_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    dest_account_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class SyncCursor(Base):
     __tablename__ = "sync_cursor"
     __table_args__ = (

@@ -21,11 +21,17 @@ class IdentityMap:
     """
 
     def __init__(self, users: Iterable[UserMapping]) -> None:
+        users = list(users)
+        # The name an account had before it was renamed still appears on events
+        # written back then; a current source_id wins if the two ever coincide.
         self._map: dict[str, str] = {
-            u.source_id.lower(): u.dest_id
+            u.previous_source_id.lower(): u.dest_id
             for u in users
-            if u.source_id and u.dest_id
+            if u.previous_source_id and u.dest_id
         }
+        self._map.update(
+            (u.source_id.lower(), u.dest_id) for u in users if u.source_id and u.dest_id
+        )
 
     def map_address(self, email: str | None) -> str | None:
         """Return the destination address for `email`, or the original (unchanged)

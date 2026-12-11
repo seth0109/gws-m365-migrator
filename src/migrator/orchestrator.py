@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -16,10 +17,17 @@ from .config import (
 from .connectors.base import BaseSource
 from .connectors.factory import build_source
 from .context import JobContext
+from .microsoft.accounts import (
+    MAILBOX_WORKLOADS,
+    AccountNotReady,
+    require_mailbox,
+    resolve_account,
+)
 from .microsoft.graph_client import GraphClient
 from .progress import RunProgress
 from .ratelimit import PerUserRateLimiter, registry
-from .state.db import init_db, session_scope
+from .state.accounts import adopt_earlier_state
+from .state.db import StateConflict, init_db, session_scope
 from .state.models import JobRun
 from .workloads.cursors import NoDeltaCursor
 
@@ -146,6 +154,7 @@ class Orchestrator:
         log.info("Starting workload=%s mode=%s users=%d", workload_name, mode, len(target_users))
 
         failed = 0
+        not_ready: Counter[str] = Counter()  # what to fix -> users it applies to
         with (
             RunProgress(workload_name, len(target_users)) as display,
             ThreadPoolExecutor(max_workers=max_workers) as pool,
@@ -167,12 +176,42 @@ class Orchestrator:
                     # still counts as a failed run so the CLI exits 1.
                     failed += 1
                     log.error("Skipped %s delta: %s", workload_name, exc)
+                except StateConflict as exc:
+                    # previous_source_id names a migration that cannot be joined
+                    # to this one: for the operator to settle, user by user.
+                    failed += 1
+                    log.error("Skipped %s for %s: %s", workload_name, user.source_id, exc)
+                except AccountNotReady as exc:
+                    # A mapping that names an account its tenant does not have
+                    # (yet) is for the operator to fix: one line per user, and
+                    # the explanation once, after the run.
+                    failed += 1
+                    not_ready[exc.remedy] += 1
+                    log.error(
+                        "Skipped %s for %s — %s: %s",
+                        workload_name, user.source_id, exc.side, exc.brief,
+                    )
                 except Exception:
                     failed += 1
                     log.exception("Failed %s for %s", workload_name, user.source_id)
                 finally:
                     display.user_finished()
+        for remedy, count in not_ready.items():
+            log.error(
+                "%d of %d user(s) skipped for %s. %s",
+                count, len(target_users), workload_name, remedy,
+            )
         return failed
+
+    def _check_destination(self, gc: GraphClient, user: UserMapping, workload_name: str) -> str:
+        """Raise AccountNotReady unless `user.dest_id` can take this workload;
+        returns the account's directory object id."""
+        dest = self.config.destination
+        account = resolve_account(gc, user.dest_id, "dest_id", dest, sample_names=False)
+        account_id = str(account["id"])
+        if workload_name in MAILBOX_WORKLOADS:
+            require_mailbox(gc, account_id, user.dest_id, dest)
+        return account_id
 
     def _run_user(
         self,
@@ -198,6 +237,8 @@ class Orchestrator:
         try:
             # The user's row is on screen for as long as the job runs.
             with display.user(user.source_id) as progress, self._build_source() as source:
+                # Both ends of the mapping are checked before any work is done.
+                source.check_account(user)
                 if mode == "whatif":
                     # Inventory-only: never touch the destination. Jobs read from
                     # the source and write rows to the package-level ManifestWriter.
@@ -208,6 +249,15 @@ class Orchestrator:
                     job_fn(ctx)
                 else:
                     with self.dest_graph_client() as client:
+                        dest_account = self._check_destination(client, user, workload_name)
+                        # An account renamed since the earlier passes (a domain
+                        # cutover) carries on from their state, not from nothing.
+                        adopt_earlier_state(
+                            user,
+                            {u.source_id for u in self.config.users},
+                            source.account_id(user),
+                            dest_account,
+                        )
                         ctx = JobContext(
                             user=user, source=source, dest_gc=client, mode=mode,
                             config=self.config, progress=progress,
