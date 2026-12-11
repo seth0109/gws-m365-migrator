@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import migrator as _pkg
 
@@ -18,6 +19,7 @@ from .config import (
 from .connectors.base import BaseSource
 from .connectors.factory import build_source
 from .context import JobContext
+from .invites import InviteReport
 from .microsoft.accounts import (
     MAILBOX_WORKLOADS,
     AccountNotReady,
@@ -234,6 +236,34 @@ class Orchestrator:
                 count, len(target_users), workload_name, remedy,
             )
         return failed
+
+    def whatif_invites(
+        self,
+        users: list[UserMapping] | None = None,
+        internal_domains: Iterable[str] = (),
+        detail: Path | None = None,
+    ) -> InviteReport:
+        """Count the mail a calendar pass would cause: the invitation Exchange
+        sends to every attendee of every event created with attendees, and how
+        many of those addresses are outside the organisation.
+
+        A whatif run of the calendar listing with `InviteReport.collect` in
+        place of the calendar job, so only the source is read and nothing is
+        sent; it runs whether or not `workloads.calendar.enabled` is set, since
+        deciding that is what the number is for. `internal_domains` adds to the
+        domains the mappings name (see `invites.internal_domains`); `detail` is
+        an optional CSV of every event that would mail someone. Users whose
+        calendars could not be read are in `failed_users`: the counts are then
+        a lower bound."""
+        with InviteReport(self.config, internal_domains, detail) as report:
+            report.failed_users = self.run_workload(
+                "calendar",
+                report.collect,
+                mode="whatif",
+                max_workers=self.config.workloads.calendar.concurrency,
+                users=users,
+            )
+        return report
 
     def record_accounts(self, users: list[UserMapping] | None = None) -> AccountsRecorded:
         """Resolve both accounts of each mapping and record their directory

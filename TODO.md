@@ -4,6 +4,26 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 invitation count)
+
+- **`migrator whatif-invites`: how many emails a calendar pass would send,
+  and how many of them are external.** Reads the source calendars the way
+  the calendar job does (whatif mode: nothing is sent, the destination is
+  not contacted, `workloads.calendar.enabled` is ignored) and counts one
+  email per attendee of every event the job would create with attendees,
+  at the remapped address, without the mailbox owner. Internal = a mapped
+  account or a domain a mapping names (`--internal-domain` adds others;
+  the tenant's verified domains are not read). Prints totals, a per-user
+  table and the external domains, and writes one row per event to
+  `invites_manifest.csv`. For a Google source the updates / cancellations
+  of single occurrences the pass would PATCH / DELETE on a series are
+  counted separately as upper bounds. Not covered: it does not say which
+  events the migrated user organised or which are in the past (the split
+  the open invitations item below needs: neither connector carries the
+  organizer on `SourceEvent` yet), and it counts events an earlier pass
+  already migrated. **Unverified against a live tenant:** the numbers have
+  not been compared with what a real pass sent.
+
 ## Recently completed (2026-12-11 attachments over 3 MB in GCC High, incomplete imports)
 
 Found on a live commercial → GCC High cutover.
@@ -322,10 +342,11 @@ Found on a live commercial → GCC High cutover.
   organizer, including meetings someone else organised, so a later edit or
   delete of the copy (by the user, or by a delta's PATCH / DELETE) notifies
   the attendees again. Until this is changed, set
-  `workloads.calendar.enabled: false` for post-cutover runs. **Change adds
-  (design not settled):** migrate events as appointments without attendees
-  (names kept in the body) by default, optionally keeping attendees only on
-  upcoming meetings the migrated user organised.
+  `workloads.calendar.enabled: false` for post-cutover runs; `migrator
+  whatif-invites` counts what a pass would send (see Recently completed).
+  **Change adds (design not settled):** migrate events as appointments
+  without attendees (names kept in the body) by default, optionally keeping
+  attendees only on upcoming meetings the migrated user organised.
 
 - **Attachments over 3 MB do not reach GCC High / DoD mailboxes.** Graph
   cannot add them there (see Recently completed); the message arrives with a

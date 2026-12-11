@@ -273,6 +273,7 @@ Re-run the same command to retry failures. Finished messages are never re-import
 | `init-config` | Scaffold `config.yaml` from CLI flags, `credentials/`, and a mapping CSV |
 | `smoke-test` | Probe the source for the first user; create + delete a test folder in their destination mailbox |
 | `whatif [-o file.csv]` | Inventory everything that would migrate; source reads only, no destination calls |
+| `whatif-invites [-o file.csv] [-d domain]` | Count the invitation emails a calendar pass would send and how many go to external addresses; source reads only, nothing is sent; see [Calendar invitations](#google-workspace-and-microsoft-365-notes) |
 | `contacts` / `calendar` / `files` / `mail` | Migrate one workload |
 | `run-all` | All enabled, source-supported workloads in order: contacts → calendar → files → mail |
 | `shared-drives [--delta]` | Google Shared Drives → auto-provisioned SharePoint sites (`google_workspace` only) |
@@ -294,7 +295,7 @@ Per-user commands take `--user/-u <source_id>`; `--user` that matches no configu
 - **Delta needs a finished full pass.** The first full pass of each workload stores a sync cursor; `delta` starts from it. A delta for a user or workload with no cursor is reported as a failed run (exit 1), never skipped quietly. Items that fail during a delta hold its cursor, so the next delta retries them; items that failed in the first full pass are retried by re-running the full command. Mail from a Microsoft 365 source is the exception: with `replay_read_state` on (the default) every delta lists the whole mailbox, so it also retries every message an earlier pass failed.
 - **No half-imported mail.** A message whose attachments cannot all be added is removed from the destination again and the item fails, so a retry never puts a second copy next to an incomplete one. If the removal fails too (an outage), the copy is recorded and removed before the next attempt.
 - **Delta semantics.** A delta brings over what is *new*, and updates files, contacts and calendar events that changed. It is not a two-way or mirror sync. For mail, a Microsoft 365 source also replays read/unread, follow-up flag and category changes made at the source after a message was migrated (`workloads.mail.replay_read_state`, on by default; only what changed at the source is sent, so it never undoes what a user did in the new mailbox). Moves between folders and deletions of migrated mail are not replayed, Gmail and IMAP deltas add new messages only, and with a Microsoft 365 source deletions of contacts, events and files are not propagated. Keep the gap between the full pass and cutover short, and run a delta immediately before and after cutover.
-- **State files** are written to the working directory and are gitignored: `migration_state.db` (id maps, folder maps, cursors, job log; **never delete it between runs**), `migrator.log`, the token caches, the whatif CSV, and the HTML report. The CSV and report contain real subjects, file names, and addresses.
+- **State files** are written to the working directory and are gitignored: `migration_state.db` (id maps, folder maps, cursors, job log; **never delete it between runs**), `migrator.log`, the token caches, the whatif and invitation CSVs, and the HTML report. The CSV and report contain real subjects, file names, and addresses.
 
 ---
 
@@ -304,7 +305,7 @@ Per-user commands take `--user/-u <source_id>`; `--user` that matches no configu
 - **Gmail labels.** A message's first user label becomes its folder and the rest become Outlook categories (`multi_label_policy: categories`), or `duplicate` copies it into every label's folder. Starred → follow-up flag; Important → an "Important" category. Spam/Trash are migrated to Junk Email / Deleted Items unless `include_spam_trash: false`.
 - **Tenant-to-tenant SharePoint.** Each `sharepoint_sites[]` entry names a `source_site` and either an existing `dest_site` or a `target_site_alias` to provision.
 - **Microsoft 365 source item ids.** Mail, contacts and events are read with ids that survive a move between folders (`source.immutable_ids`, default `true`), so a message the user files elsewhere between two passes is not migrated twice. The ids are the keys of `migration_state.db`: do not change this setting once a pass has run.
-- **Calendar caution.** Verify on one pilot mailbox whether creating events with attendees sends invitations in your tenant before running `calendar` at scale (tracked in `TODO.md`).
+- **Calendar invitations.** Microsoft Graph mails an invitation to every attendee of every event it creates with attendees, from the mailbox the event is created in, and this cannot be switched off (tracked in `TODO.md`). Before running `calendar`, size it with `migrator whatif-invites`: it reads the source calendars only and prints how many emails a calendar pass would send and how many of them go to external addresses, per user and by external domain, and lists every such event in `invites_manifest.csv` (`-o` for another path, `-u` for one user). One email is one attendee of one event, and a meeting that sits in several migrated calendars is sent once from each. An address is internal when it is a mapped account or in a domain that a `source_id` or `dest_id` names; add any other domain of your own (an alias domain) with `--internal-domain/-d`, since the destination's domain list is not read. For a Google source it also counts, as upper bounds, the updates and cancellations for single occurrences the pass changes or deletes on a recurring meeting. It counts every event at the source, including ones an earlier pass already migrated, and runs even when `workloads.calendar.enabled` is `false`.
 
 ---
 
@@ -332,5 +333,6 @@ src/migrator/
 ├── state/            # SQLAlchemy models + session helpers
 ├── workloads/        # contacts / calendar / files / mail jobs
 ├── whatif.py         # manifest writer
+├── invites.py        # whatif-invites: the mail a calendar pass would send
 └── reporting.py      # validation report
 ```
