@@ -4,6 +4,19 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 `provision-onedrive`)
+
+- **`migrator provision-onedrive` creates the missing OneDrives ahead of the
+  files run.** It checks every destination account (shared mailboxes
+  skipped), asks SharePoint for all the missing drives in one request
+  (`request_onedrives`, 200 names per POST) and waits for them (`--wait`
+  minutes, default 10; 0 requests and returns). Destination tenant only,
+  nothing migrated, no state: a re-run shows what is still missing. Exit 1
+  for a refused request, an unknown account or a drive that did not appear
+  in the wait. Same request, permissions and caveat as the per-user one
+  below: **unverified against a live tenant**, and undocumented by Microsoft
+  for app-only use.
+
 ## Recently completed (2026-12-11 renamed accounts / domain cutover)
 
 - **An account renamed between two passes continues its migration.** State is
@@ -437,15 +450,25 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
 
 ## Open — Reliability / scale
 
-- **OneDrives are requested one user at a time.** Each account without a
-  OneDrive is requested when its own files job starts, and that worker then
-  waits up to ~2.5 min. In a new tenant where nobody has one, a first `files`
-  run spends most of its time waiting and may still skip accounts whose drive
-  was not online in time (a re-run picks them up). **Change adds:** one bulk
-  request (the call takes 200 sign-in names) for every target account before
-  the pool starts — in `run-all`, before contacts and calendar, so the drives
-  are there by the time files runs — and no re-request for an account already
-  asked for in the last few minutes.
+- **A files run still requests OneDrives one user at a time.** `migrator
+  provision-onedrive` requests every missing one up front, but it is a
+  separate step: a `files` / `run-all` started without it requests each drive
+  when that user's job starts, and the worker then waits up to ~2.5 min. In a
+  new tenant that first run spends most of its time waiting and may skip
+  accounts whose drive was not online in time (a re-run picks them up).
+  **Change adds:** the same bulk request at the start of `run-all` (before
+  contacts and calendar, so the drives are there by the time files runs) and
+  of `files`, and no re-request for an account asked for in the last few
+  minutes (which needs the request recorded in state).
+
+- **`provision-onedrive` cannot tell "not created yet" from "never will
+  be".** An account with no OneDrive licence, or one blocked from signing in,
+  answers the same 404 as one whose drive is queued, and SharePoint drops its
+  request without a word, so it is reported as "not online yet" on every
+  run. **Change adds:** read `assignedPlans` / `accountEnabled` for the
+  accounts still missing after the wait (check the property and service
+  names against the v1.0 user page first) and name those as unlicensed or
+  disabled.
 
 - **Files are fully buffered in memory.** `fetch_file` returns full `bytes`.
   **Change adds:** streaming download→upload.

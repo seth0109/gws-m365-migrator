@@ -23,6 +23,9 @@ A refusal is therefore an expected answer: it is raised as
 """
 from __future__ import annotations
 
+import logging
+import time
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -31,8 +34,13 @@ import httpx
 from ..auth.ms_auth import TokenError
 from .graph_client import GraphClient
 
+log = logging.getLogger(__name__)
+
 _ENQUEUE = "/_api/SP.UserProfiles.ProfileLoader.GetProfileLoader/CreatePersonalSiteEnqueueBulk"
 _JSON = "application/json;odata=nometadata"
+
+# The most accounts one request may name (the limit Request-SPOPersonalSite documents).
+MAX_PER_REQUEST = 200
 
 # What has to be in place for SharePoint to take the request.
 REQUIREMENTS = (
@@ -96,23 +104,42 @@ def admin_host(gc: GraphClient) -> str:
     return f"{name}-admin.{rest}"
 
 
-def request_onedrive(gc: GraphClient, sign_in_name: str) -> str:
-    """Queue the creation of one account's OneDrive and return the admin host
+def request_onedrives(gc: GraphClient, sign_in_names: Sequence[str]) -> str:
+    """Queue the creation of these accounts' OneDrives and return the admin host
     that took the request. Raises `OneDriveRequestRefused` when it was not taken.
 
-    Accepted is not created: SharePoint builds the site later, and drops without
+    Accepted is not created: SharePoint builds the sites later, and drops without
     a word a request for an account that has no OneDrive licence or may not sign
     in. An account that already has a OneDrive is ignored too, so asking again
-    on a re-run does no harm."""
+    on a re-run does no harm. The names go out `MAX_PER_REQUEST` at a time; a
+    refusal part-way says how many had been taken by then."""
     host = admin_host(gc)
     try:
         token = gc.token_for(f"https://{host}/.default")
     except TokenError as exc:
         raise OneDriveRequestRefused(f"no token for {host} ({exc})") from exc
+    for start in range(0, len(sign_in_names), MAX_PER_REQUEST):
+        try:
+            _enqueue(gc, host, token, sign_in_names[start : start + MAX_PER_REQUEST])
+        except OneDriveRequestRefused as exc:
+            if not start:
+                raise
+            raise OneDriveRequestRefused(
+                f"{exc} (after the first {start} of {len(sign_in_names)} accounts were accepted)"
+            ) from exc
+    return host
+
+
+def request_onedrive(gc: GraphClient, sign_in_name: str) -> str:
+    """`request_onedrives` for one account."""
+    return request_onedrives(gc, [sign_in_name])
+
+
+def _enqueue(gc: GraphClient, host: str, token: str, sign_in_names: Sequence[str]) -> None:
     try:
         gc.post(
             f"https://{host}{_ENQUEUE}",
-            json={"emailIDs": [sign_in_name]},
+            json={"emailIDs": list(sign_in_names)},
             # Not a Graph URL, so the client adds no headers of its own.
             headers={"Authorization": f"Bearer {token}", "Accept": _JSON, "Content-Type": _JSON},
             quiet_statuses=(401, 403),
@@ -125,4 +152,54 @@ def request_onedrive(gc: GraphClient, sign_in_name: str) -> str:
         raise OneDriveRequestRefused(f"{host} could not be reached ({exc})") from exc
     except ValueError:
         pass  # accepted, with a body that is not JSON
-    return host
+
+
+def _is_mysite_missing(resp: httpx.Response) -> bool:
+    """True if a 404 is the 'OneDrive not provisioned yet' signal (vs. a real
+    missing-resource error like a bad user id)."""
+    if resp.status_code != 404:
+        return False
+    text = resp.text.lower()
+    return "mysite" in text or "resourcenotfound" in text
+
+
+def onedrive_exists(gc: GraphClient, ms_user_id: str) -> bool:
+    """Whether the account has a OneDrive. False only for the 404 Graph gives
+    for one that was never created ("mysite not found"); any other error is
+    raised as it is."""
+    try:
+        gc.get(
+            f"/users/{ms_user_id}/drive",
+            params={"$select": "id"},
+            user_key=ms_user_id,
+            quiet_statuses=(404,),  # the expected answer while there is no drive
+        )
+        return True
+    except httpx.HTTPStatusError as exc:
+        if _is_mysite_missing(exc.response):
+            return False
+        if exc.response.status_code == 404:  # quietened above: keep the reason
+            log.error("Graph GET /users/%s/drive -> 404: %s", ms_user_id, exc.response.text)
+        raise
+
+
+def wait_for_onedrives(
+    gc: GraphClient, missing: dict[str, str], wait_seconds: float, poll_seconds: float = 30.0
+) -> None:
+    """Check the accounts in `missing` (object id -> sign-in name) every
+    `poll_seconds` until each has its OneDrive or `wait_seconds` have passed.
+    An account whose drive came online is removed from `missing`; what is left
+    when this returns still has none."""
+    requested, left = len(missing), float(wait_seconds)
+    while missing and left > 0:
+        pause = min(poll_seconds, left)
+        started = time.monotonic()
+        time.sleep(pause)
+        for account_id in list(missing):
+            if onedrive_exists(gc, account_id):
+                del missing[account_id]
+        log.info(
+            "%d of %d requested OneDrive(s) online", requested - len(missing), requested
+        )
+        # A round over many accounts takes time of its own: count it.
+        left -= max(pause, time.monotonic() - started)

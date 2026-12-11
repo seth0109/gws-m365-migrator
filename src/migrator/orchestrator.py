@@ -25,6 +25,12 @@ from .microsoft.accounts import (
     resolve_account,
 )
 from .microsoft.graph_client import GraphClient
+from .microsoft.onedrive import (
+    OneDriveRequestRefused,
+    onedrive_exists,
+    request_onedrives,
+    wait_for_onedrives,
+)
 from .progress import RunProgress
 from .ratelimit import PerUserRateLimiter, registry
 from .state.accounts import adopt_earlier_state
@@ -47,6 +53,19 @@ class AccountsRecorded:
     # Recorded, but nothing has been migrated under this source_id: an account
     # not migrated yet — or, after a rename, one not tied to its earlier name.
     without_state: list[str] = field(default_factory=list)
+
+
+@dataclass
+class OneDrivesProvisioned:
+    """What `Orchestrator.provision_onedrives` found and did, for the CLI to report."""
+
+    existing: int = 0  # accounts that already had a OneDrive
+    requested: int = 0  # accounts SharePoint was asked to create one for
+    shared: int = 0  # shared-mailbox mappings: there is no OneDrive to create
+    failed: int = 0  # destination accounts that did not resolve
+    refused: str | None = None  # why SharePoint did not take the request
+    # Sign-in names of the accounts that had no OneDrive when the method returned.
+    missing: list[str] = field(default_factory=list)
 
 
 class Orchestrator:
@@ -263,6 +282,69 @@ class Orchestrator:
                 )
         for remedy, count in not_ready.items():
             log.error("%d of %d account(s) not recorded. %s", count, len(targets), remedy)
+        return result
+
+    def provision_onedrives(
+        self,
+        users: list[UserMapping] | None = None,
+        wait_seconds: float = 600,
+        poll_seconds: float = 30,
+    ) -> OneDrivesProvisioned:
+        """Ask SharePoint to create the OneDrive of every destination account
+        that has none, then wait up to `wait_seconds` for them to come online.
+
+        The files job does this for one account at a time, each worker waiting
+        for its own drive. Here every account that lacks one goes out in a
+        single request ahead of the run, so the drives are there when it starts.
+        Only the destination tenant is contacted; shared mailboxes have no
+        OneDrive and are skipped; nothing is recorded in the state database, so
+        running it again is how to see which drives are still missing (the ones
+        that are get requested again, which SharePoint accepts)."""
+        targets = self.config.users if users is None else users
+        dest = self.config.destination
+        result = OneDrivesProvisioned()
+        not_ready: Counter[str] = Counter()  # what to fix -> accounts it applies to
+        checked: set[str] = set()
+        missing: dict[str, str] = {}  # object id -> sign-in name, which the request takes
+        with self.dest_graph_client() as gc:
+            for user in targets:
+                if user.mailbox_type == "shared":
+                    result.shared += 1
+                    continue
+                try:
+                    account = resolve_account(
+                        gc, user.dest_id, "dest_id", dest, sample_names=False
+                    )
+                except AccountNotReady as exc:
+                    result.failed += 1
+                    not_ready[exc.remedy] += 1
+                    log.error("No OneDrive requested — %s: %s", exc.side, exc.brief)
+                    continue
+                account_id = str(account["id"])
+                if account_id in checked:  # two mappings into one account
+                    continue
+                checked.add(account_id)
+                if onedrive_exists(gc, account_id):
+                    result.existing += 1
+                else:
+                    missing[account_id] = str(account.get("userPrincipalName") or user.dest_id)
+            for remedy, count in not_ready.items():
+                log.error("%d of %d account(s) not found. %s", count, len(targets), remedy)
+            if not missing:
+                return result
+            try:
+                host = request_onedrives(gc, list(missing.values()))
+            except OneDriveRequestRefused as exc:
+                result.refused = str(exc).rstrip(".")
+                result.missing = sorted(missing.values())
+                return result
+            result.requested = len(missing)
+            log.info("Asked %s to create the OneDrive of %d account(s)", host, len(missing))
+            wait_for_onedrives(gc, missing, wait_seconds, poll_seconds)
+            result.missing = sorted(missing.values())
+            if wait_seconds > 0:
+                for name in result.missing:
+                    log.warning("Still no OneDrive for %s", name)
         return result
 
     def _check_destination(self, gc: GraphClient, user: UserMapping, workload_name: str) -> str:

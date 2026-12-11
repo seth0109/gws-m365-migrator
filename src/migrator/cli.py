@@ -321,6 +321,73 @@ def record_accounts(
         raise typer.Exit(1)
 
 
+@app.command("provision-onedrive")
+def provision_onedrive(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    wait: Annotated[
+        int,
+        typer.Option(
+            "--wait", min=0,
+            help="Minutes to wait for the requested OneDrives to come online (0: request only)",
+        ),
+    ] = 10,
+) -> None:
+    """Create the OneDrive of every destination account that has none.
+
+    Run it ahead of the files workload, which otherwise requests them one user
+    at a time and waits for each. Run it again to see which are still missing.
+    """
+    from rich.markup import escape
+
+    from .microsoft.onedrive import REQUIREMENTS
+
+    orch = _build_orchestrator(config)
+    try:
+        result = orch.provision_onedrives(
+            _filter_users(orch.config, user), wait_seconds=wait * 60
+        )
+    except httpx.HTTPStatusError as exc:  # e.g. the app may not read drives at all
+        console.print(f"[red]{escape(_explain_graph_error(exc))}")
+        raise typer.Exit(1) from exc
+
+    shared = f"; {result.shared} shared mailbox(es) skipped" if result.shared else ""
+    console.print(f"{result.existing} account(s) already have a OneDrive{shared}.")
+    left = len(result.missing)
+    names = escape(", ".join(result.missing[:10]) + (", ..." if left > 10 else ""))
+    not_waited = bool(result.requested) and wait == 0
+    if result.refused:
+        console.print(
+            f"[red]{left} account(s) have none, and SharePoint did not take the request to "
+            f"create them: {escape(result.refused)}. To let the tool request them, "
+            f"{REQUIREMENTS}. Or create them with Request-SPOPersonalSite in the SharePoint "
+            f"Online Management Shell. Without one: {names}."
+        )
+    elif not_waited:
+        console.print(
+            f"[yellow]Asked SharePoint to create {result.requested}. It does that in the "
+            "background; run this command again to see which are online."
+        )
+    elif left:
+        console.print(
+            f"[yellow]Asked SharePoint to create {result.requested}: {result.requested - left} "
+            f"online, {left} not after {wait} min ({names}). SharePoint creates them in the "
+            "background, usually within minutes, occasionally much later: run this command "
+            "again to check. One that never appears belongs to an account with no license "
+            "that includes OneDrive, or one that is blocked from signing in."
+        )
+    elif result.requested:
+        console.print(
+            f"[green]Asked SharePoint to create {result.requested}: all of them are online."
+        )
+    if result.failed:
+        console.print(
+            f"[red]{result.failed} destination account(s) were not found; see the lines above."
+        )
+    if result.failed or result.refused or (left and not not_waited):
+        raise typer.Exit(1)
+
+
 @app.command("init-config")
 def init_config(
     source_type: Annotated[

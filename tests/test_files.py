@@ -22,13 +22,13 @@ from migrator.config import Microsoft365DestinationConfig
 from migrator.microsoft.accounts import AccountNotReady
 from migrator.microsoft.files import (
     _PROVISION_WAITS,
-    _is_mysite_missing,
     ensure_folder,
     ensure_onedrive,
     upload_large_file,
     upload_small_file,
 )
 from migrator.microsoft.graph_client import GraphClient
+from migrator.microsoft.onedrive import _is_mysite_missing
 
 
 def _resp(code: int, text: str = "") -> httpx.Response:

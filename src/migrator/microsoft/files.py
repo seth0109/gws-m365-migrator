@@ -9,7 +9,7 @@ import httpx
 from ..config import Microsoft365DestinationConfig
 from .accounts import AccountNotReady, describe_tenant
 from .graph_client import GraphClient
-from .onedrive import REQUIREMENTS, OneDriveRequestRefused, request_onedrive
+from .onedrive import REQUIREMENTS, OneDriveRequestRefused, onedrive_exists, request_onedrive
 
 log = logging.getLogger(__name__)
 
@@ -26,15 +26,6 @@ _NO_ONEDRIVE_AT_ALL = (
     "A shared mailbox has no OneDrive at all: set mailbox_type: shared on its users[] "
     "entry so the files workload skips it."
 )
-
-
-def _is_mysite_missing(resp: httpx.Response) -> bool:
-    """True if a 404 is the 'OneDrive not provisioned yet' signal (vs. a real
-    missing-resource error like a bad user id)."""
-    if resp.status_code != 404:
-        return False
-    text = resp.text.lower()
-    return "mysite" in text or "resourcenotfound" in text
 
 
 def ensure_onedrive(
@@ -61,19 +52,8 @@ def ensure_onedrive(
     for attempt, delay in enumerate(_PROVISION_WAITS, start=1):
         if delay:
             time.sleep(delay)
-        try:
-            gc.get(
-                f"/users/{ms_user_id}/drive",
-                params={"$select": "id"},
-                user_key=ms_user_id,
-                quiet_statuses=(404,),  # the expected answer while there is no drive
-            )
+        if onedrive_exists(gc, ms_user_id):
             return
-        except httpx.HTTPStatusError as exc:
-            if not _is_mysite_missing(exc.response):
-                if exc.response.status_code == 404:  # quietened above: keep the reason
-                    log.error("Graph GET /users/%s/drive -> 404: %s", ms_user_id, exc.response.text)
-                raise
         if attempt > 1:
             log.info(
                 "Still no OneDrive for %s (check %d of %d)",
