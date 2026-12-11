@@ -570,6 +570,202 @@ def provision_onedrive(
         raise typer.Exit(1)
 
 
+_DELETE_OPT = typer.Option(
+    "--delete",
+    help="Move the listed messages to the mailbox's Deleted Items (default: only list them)",
+)
+
+
+@app.command("cleanup-incomplete")
+def cleanup_incomplete(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    log_file: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--log",
+            help="Log of the earlier runs (repeatable). Default: the config's log_file",
+        ),
+    ] = None,
+    output: Annotated[
+        Path, typer.Option("--output", "-o", help="CSV of every copy the log names")
+    ] = Path("cleanup_manifest.csv"),
+    delete: Annotated[bool, _DELETE_OPT] = False,
+) -> None:
+    """List the incomplete message copies earlier runs left in destination
+    mailboxes; with --delete, move them to Deleted Items.
+
+    The copies are the ones the log names: imports that failed while adding
+    attachments, before the tool took such a message back itself. A copy stays
+    until its message has been migrated completely. Run it without --delete
+    first and read the list.
+    """
+    from rich.markup import escape
+
+    from . import cleanup as found
+
+    cfg = _load_config(config)
+    # Before logging is set up: that creates a missing log file, empty.
+    logs = log_file or ([cfg.log_file] if cfg.log_file else [])
+    if not logs:
+        console.print(
+            "[red]The config sets no log_file, so there is no log to read: name the log of "
+            "the earlier runs with --log."
+        )
+        raise typer.Exit(1)
+    for path in logs:
+        if not path.is_file():
+            console.print(
+                f"[red]There is no log at {escape(str(path.resolve()))}. Nothing was checked. "
+                "Run the command from the folder the earlier runs used, or name their log "
+                "with --log."
+            )
+            raise typer.Exit(1)
+
+    orch = _build_orchestrator(config)
+    users = _filter_users(orch.config, user)
+    try:
+        with orch.dest_graph_client() as gc:
+            result = found.cleanup_incomplete(
+                orch.config, gc, logs, users, delete=delete, detail=output
+            )
+    except httpx.HTTPStatusError as exc:  # e.g. the app may not read the directory
+        console.print(f"[red]{escape(_explain_graph_error(exc))}")
+        raise typer.Exit(1) from exc
+
+    names = escape(", ".join(str(p) for p in logs))
+    if not result.logged:
+        console.print(
+            f"No import in {names} failed after it had created its message: there is "
+            "nothing to clean up.",
+            highlight=False,
+        )
+    else:
+        elsewhere = (
+            f" {result.other_accounts} of them in accounts outside this run (another "
+            "--user, or an account that is not in the config or was not found)."
+            if result.other_accounts else ""
+        )
+        console.print(
+            f"{names} names {result.logged} incomplete copy(ies) left by failed imports."
+            f"{elsewhere}",
+            highlight=False,
+        )
+    if result.other_services:
+        console.print(
+            f"[yellow]{result.other_services} failed import(s) in the log were made on another "
+            f"Graph service than this destination's ({escape(orch.config.destination.cloud)} "
+            "cloud) and were not looked at: is this the log of this config?"
+        )
+    state_db = escape(str(orch.config.state_db.resolve()))
+    wording = {
+        found.REMOVE: "[bold]{n}[/bold] can be moved to Deleted Items: a complete copy of "
+        "the message has been migrated since",
+        found.REMOVED: "[green]{n} moved to Deleted Items",
+        found.GONE: "{n} no longer there: moved to another folder or deleted since",
+        found.IN_DELETED_ITEMS: "{n} in Deleted Items already, left there",
+        found.NO_COMPLETE_COPY: "[yellow]{n} kept: the message has no complete copy yet. "
+        "Run a pass that migrates it (migrator delta), then this command again",
+        found.NOT_IN_STATE: "[yellow]{n} kept: " + state_db + " has no record of the "
+        "message, so nothing says a complete copy exists",
+        found.RECORDED: "{n} kept: the state database records them as the migrated copy",
+        found.FAILED: "[red]{n} could not be checked or moved; see the lines above",
+    }
+    for outcome, text in wording.items():
+        if result.outcomes[outcome]:
+            # Not str.format: the state database path is part of one of the texts.
+            count = str(result.outcomes[outcome])
+            console.print("  " + text.replace("{n}", count), highlight=False)
+    if sum(result.outcomes.values()):
+        console.print(f"Each one is listed in {escape(str(output))}.", highlight=False)
+    if result.outcomes[found.REMOVE]:
+        console.print("Nothing was changed. Run the command again with --delete to move them.")
+    if result.failed_accounts:
+        console.print(
+            f"[red]{result.failed_accounts} destination account(s) were not found; see the "
+            "lines above."
+        )
+    if result.failed_accounts or result.outcomes[found.FAILED]:
+        raise typer.Exit(1)
+
+
+@app.command()
+def dedupe(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="CSV of every duplicated message and its copies"),
+    ] = Path("dedupe_manifest.csv"),
+    delete: Annotated[bool, _DELETE_OPT] = False,
+) -> None:
+    """List duplicate messages in destination mailboxes; with --delete, move
+    the extra copies to Deleted Items. Mail only.
+
+    Two messages are duplicates when they are in the same folder and have the
+    same Message-ID, sent time and subject. The copy with the most attachment
+    content stays. Run it without --delete first and read the list.
+    """
+    from rich.markup import escape
+
+    from . import dedupe as found
+
+    orch = _build_orchestrator(config)
+    users = _filter_users(orch.config, user)
+    try:
+        with orch.dest_graph_client() as gc:
+            result = found.dedupe_mail(orch.config, gc, users, delete=delete, detail=output)
+    except httpx.HTTPStatusError as exc:  # e.g. the app may not read the directory
+        console.print(f"[red]{escape(_explain_graph_error(exc))}")
+        raise typer.Exit(1) from exc
+
+    read = f"Read {result.mailboxes} mailbox(es), {result.messages:,} message(s)"
+    if result.extra:
+        console.print(
+            f"{read}: {result.duplicated:,} message(s) are in the same folder more than "
+            f"once, as {result.extra:,} extra copy(ies).",
+            highlight=False,
+        )
+    else:
+        console.print(f"{read}: no message is in the same folder twice.", highlight=False)
+    shown = 20
+    busiest = sorted(result.by_user.items(), key=lambda kv: (-kv[1][1], kv[0]))
+    if len(busiest) > 1:
+        for name, (duplicated, extra) in busiest[:shown]:
+            console.print(
+                f"  {escape(name)}: {extra:,} extra copy(ies) of {duplicated:,} message(s)",
+                highlight=False,
+            )
+        if len(busiest) > shown:
+            console.print(f"  and {len(busiest) - shown} more mailbox(es)", highlight=False)
+    if result.extra:
+        console.print(
+            f"Each message, the copy that stays and why are in {escape(str(output))}.",
+            highlight=False,
+        )
+    if delete:
+        if result.removed:
+            console.print(f"[green]{result.removed:,} moved to Deleted Items.")
+        if result.gone:
+            console.print(f"{result.gone:,} were no longer there when it came to moving them.")
+        if result.failed:
+            console.print(
+                f"[red]{result.failed:,} could not be moved; see the lines above."
+            )
+    elif result.extra:
+        console.print(
+            "Nothing was changed. Run the command again with --delete to move the extra "
+            "copies to Deleted Items."
+        )
+    if result.failed_accounts:
+        console.print(
+            f"[red]{result.failed_accounts} mailbox(es) were not found or could not be read "
+            "to the end (see the lines above), so there may be more duplicates than these."
+        )
+    if result.failed_accounts or result.failed:
+        raise typer.Exit(1)
+
+
 @app.command("init-config")
 def init_config(
     source_type: Annotated[

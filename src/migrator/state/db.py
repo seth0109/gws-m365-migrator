@@ -184,6 +184,22 @@ def get_dest_id(session: Session, user_email: str, workload: str, source_id: str
     ).scalar_one_or_none()
 
 
+def migrated_dest_ids(session: Session, user_email: str, workload: str) -> set[str]:
+    """The destination id of every item of a user's workload that is `done`:
+    the copies the migration itself knows about, as opposed to anything else a
+    mailbox holds. An id is as it was when the item was created — a regular
+    Outlook id changes when its owner moves the item to another folder."""
+    found = session.execute(
+        select(ItemMap.dest_id).where(
+            ItemMap.user_email == user_email,
+            ItemMap.workload == workload,
+            ItemMap.status == "done",
+            ItemMap.dest_id.is_not(None),
+        )
+    ).scalars()
+    return {dest_id for dest_id in found if dest_id}
+
+
 def get_item_hash(session: Session, user_email: str, workload: str, source_id: str) -> str | None:
     return session.execute(
         select(ItemMap.source_hash)

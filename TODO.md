@@ -4,6 +4,31 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 mailbox cleanup: incomplete copies, duplicates)
+
+- **`migrator cleanup-incomplete` removes the incomplete copies earlier runs
+  left.** Before the fix further down, an import that failed while adding
+  attachments left the message it had created, and only the log recorded its
+  id. The command reads `migrator.log` for the job's own line (`Failed message
+  <source id>: ... for url '.../users/<id>/messages/<id>/attachments
+  [/createUploadSession]'`): a failed import whose error names a message's
+  attachments is exactly an import that had created that message. It lists
+  each one with what applies to it and, with `--delete`, moves the removable
+  ones to Deleted Items. A copy is kept until the state database has its
+  source message as `done` (so a complete copy exists), is never the copy the
+  state database records, and is left alone when it is in Deleted Items or no
+  longer at that id. (`cleanup.py`, `microsoft/mailbox.py`.)
+- **`migrator dedupe` finds duplicate mail in destination mailboxes** by
+  reading them: same folder, same Message-ID, sent time and subject. The copy
+  with the most attachment content stays, then the one the migration
+  recorded, then the oldest; with `--delete` the others are moved to Deleted
+  Items. Deleted Items and the Outbox are not searched. (`dedupe.py`.)
+- Both only list by default and write a CSV. Neither deletes: the one write
+  is `message: move` to `deleteditems` (documented for all national clouds),
+  because Microsoft's `message: delete` page does not say where a deleted
+  message goes. Tests: `tests/test_housekeeping.py`, against a tenant model
+  that fails on any other write. Not run against a live tenant yet.
+
 ## Recently completed (2026-12-11 invitation count)
 
 - **`migrator whatif-invites`: how many emails a calendar pass would send,
@@ -331,6 +356,26 @@ Found on a live commercial → GCC High cutover.
 
 ## Open — Correctness / data fidelity
 
+- **Next up (decided 2026-12-11): put the attachments over 3 MB in the
+  user's OneDrive (GCC High / DoD).** Graph cannot add them to the message
+  there (see Recently completed), so the message arrives with a note in
+  their place and the file itself is nowhere at the destination. The goal is
+  only that the user has every file: **no link in the message is needed.**
+  **Change adds:** `oversize_attachments: onedrive`, which uploads each such
+  attachment to the mailbox owner's OneDrive (drive upload sessions do exist
+  in those clouds, and `microsoft/files.py` already has the writer) into one
+  folder, for example `Migrated mail attachments/<received date> <subject>/
+  <file name>`; the note already left in the message can name that folder.
+  To settle when building it: (1) the messages already migrated with a note
+  (`done` mail rows with `last_error`) need a pass that fetches just those
+  attachments from the source, keyed by the row's source message id;
+  (2) a shared mailbox has no OneDrive, so either the note stays as it is or
+  the files go to a named account; (3) the OneDrive may have to be requested
+  first (`ensure_onedrive`); (4) file names go through the path sanitizer
+  and two attachments can share a name. Microsoft's mailbox import API is
+  listed as not available in the US Government clouds, so it is not a way
+  around this.
+
 - **Creating events with attendees sends invitations — confirmed live
   (2026-12-11): do not run `calendar` into a tenant whose users are live.**
   A calendar full pass after a cutover sent a meeting invitation to every
@@ -348,24 +393,20 @@ Found on a live commercial → GCC High cutover.
   without attendees (names kept in the body) by default, optionally keeping
   attendees only on upcoming meetings the migrated user organised.
 
-- **Attachments over 3 MB do not reach GCC High / DoD mailboxes.** Graph
-  cannot add them there (see Recently completed); the message arrives with a
-  note instead. **Change adds:** an `oversize_attachments` mode that uploads
-  the file to the user's OneDrive (drive upload sessions do exist in those
-  clouds) and puts the link in the note; or another transport for such
-  messages. Microsoft's mailbox import API is listed as not available in
-  the US Government clouds, so it is not one.
-
-- **Incomplete copies from runs before 2026-12-11 are still in the
-  destination mailboxes.** Each failed attempt at a message with an
-  attachment over 3 MB left one copy (body plus the attachments added before
-  the failing one), and nothing recorded its id. The retry now adds one
-  complete copy and leaves those alone. They can be identified exactly from
-  `migrator.log`: every `POST .../users/<id>/messages/<id>/attachments/
-  createUploadSession` that answered 405 names the destination user and the
-  incomplete message (ids are regular ids: one the user has since moved is
-  no longer found). **Change adds:** a cleanup command that reads those ids
-  from the log, lists them (dry run), and deletes them on request.
+- **`cleanup-incomplete` and `dedupe`: what they do not reach.** (a) An
+  import that failed on a timeout logged no URL, and the failed extra folder
+  copies of `multi_label_policy: duplicate` are only warnings: the log names
+  neither, so only `dedupe` finds them, and only next to another copy.
+  (b) `dedupe` matches on Message-ID, so copies imported through the retry
+  that drops `internetMessageId` (a tenant that 400s the fidelity fields)
+  are not matched. (c) A recorded copy that `dedupe` moves away leaves
+  `ItemMap.dest_id` pointing at an id that is gone; the mail job treats that
+  as "moved by the user", so that message gets no more read/flag replay.
+  (d) Mail only: a second full pass also duplicates contacts, files and
+  events, and events must not be removed by deleting them (Exchange sends
+  cancellations). **Change adds:** re-point the row at the copy that stays;
+  a contacts and a files dedupe; a second matching rule for messages without
+  their original Message-ID, if a tenant turns out to need it.
 
 - **JSON import stores message content as "headers" when the source MIME has
   bare-LF line endings.** `_header_text` cuts the original header block at the
