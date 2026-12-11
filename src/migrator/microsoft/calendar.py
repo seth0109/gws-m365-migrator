@@ -54,6 +54,17 @@ def delete_event(gc: GraphClient, ms_user_id: str, event_id: str) -> None:
     gc.delete(f"/users/{ms_user_id}/events/{event_id}", user_key=ms_user_id)
 
 
+def has_attendees(gc: GraphClient, ms_user_id: str, event_id: str) -> bool:
+    """Whether an event at the destination has invitees, i.e. is a meeting:
+    changing or deleting it as its organizer makes Exchange notify them."""
+    event = gc.get(
+        f"/users/{ms_user_id}/events/{event_id}",
+        user_key=ms_user_id,
+        params={"$select": "id,attendees"},
+    )
+    return bool(event.get("attendees"))
+
+
 def find_instance(
     gc: GraphClient,
     ms_user_id: str,

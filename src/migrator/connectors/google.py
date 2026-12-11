@@ -326,6 +326,7 @@ class GoogleWorkspaceSource(BaseSource):
             out.append(CalendarRef(
                 cal_id=cal_id, name=gcal.get("summary", cal_id),
                 primary=bool(gcal.get("primary")),
+                shared=_someone_elses(gcal, user.source_id),
             ))
         return out
 
@@ -365,6 +366,8 @@ class GoogleWorkspaceSource(BaseSource):
                 modified_time=modified,
                 notes=note,
                 is_organizer=_organized_by(event, user.source_id, cal.primary),
+                organizer=_organizer(event),
+                online_meeting_url=_conference_link(event),
             )
 
 
@@ -412,6 +415,54 @@ def _map_contact(c: dict[str, Any]) -> dict[str, Any]:
         }
 
     return body
+
+
+def _someone_elses(gcal: dict[str, Any], user_email: str) -> bool:
+    """Whether a calendar on the user's list is another person's.
+
+    A secondary calendar names its one `dataOwner`; `accessRole: owner` is not
+    that (any number of people can manage a calendar) and is only what is left
+    to go by when the entry names no data owner. A calendar under a plain
+    address is that account's own. Holiday calendars, rooms and imported feeds
+    (`...calendar.google.com` ids without a data owner) belong to nobody."""
+    cal_id = str(gcal.get("id", "")).lower()
+    if gcal.get("primary") or cal_id == user_email.lower():
+        return False
+    owner = gcal.get("dataOwner")
+    if isinstance(owner, str) and owner:
+        return owner.lower() != user_email.lower()
+    if cal_id.endswith("@group.calendar.google.com"):
+        return gcal.get("accessRole") != "owner"
+    return not cal_id.endswith(".calendar.google.com")
+
+
+def _organizer(event: dict[str, Any]) -> dict[str, str] | None:
+    """Who organised the event, as a person: on a secondary calendar the
+    `organizer` is the calendar itself, and the `creator` is who put it there."""
+    for key in ("organizer", "creator"):
+        who = event.get(key)
+        if not isinstance(who, dict):
+            continue
+        address = who.get("email")
+        if isinstance(address, str) and address and not address.lower().endswith(
+            ".calendar.google.com"
+        ):
+            return {"name": str(who.get("displayName") or address), "address": address}
+    return None
+
+
+def _conference_link(event: dict[str, Any]) -> str:
+    """The link to join the conference attached to the event, whoever provides
+    it (an add-on's is in `conferenceData` like Google's own): the video entry
+    point, or failing that any other web link."""
+    data = event.get("conferenceData")
+    points = data.get("entryPoints") if isinstance(data, dict) else None
+    links = [
+        (point.get("entryPointType") != "video", str(point["uri"]))
+        for point in points or []
+        if isinstance(point, dict) and str(point.get("uri") or "").lower().startswith("http")
+    ]
+    return min(links)[1] if links else ""
 
 
 def _organized_by(event: dict[str, Any], user_email: str, primary: bool) -> bool | None:

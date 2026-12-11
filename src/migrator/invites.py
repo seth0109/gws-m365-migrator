@@ -9,9 +9,12 @@ organisation. Nothing is written to either tenant.
 
 By default only **upcoming meetings the migrated user organises** are counted:
 the ones an invitation could sensibly be sent for. `all_events=True` counts
-what `calendar_job` does today, which is every event it creates, past ones and
-ones other people organised included; that figure is kept either way
-(`everything`) so the two can be put side by side.
+what `calendar_job` does with `workloads.calendar.invitations: all`, which is
+every event it creates, past ones and ones other people organised included;
+that figure is kept either way (`everything`) so the two can be put side by
+side. With `invitations: none`, the default, the job invites nobody and sends
+none of this: the numbers then say what inviting would have cost. A calendar
+that belongs to someone else is not read, as the job does not migrate it.
 
 - an event that would be created with attendees is one **invitation** per
   attendee. Every copy counts: a meeting that sits in five migrated calendars
@@ -212,6 +215,7 @@ class _Found:
     """What one user's calendars held; merged into the report in one step."""
 
     events_read: int = 0
+    calendars_skipped: int = 0
     counted: InviteCounts = field(default_factory=InviteCounts)
     everything: InviteCounts = field(default_factory=InviteCounts)
     by_kind: dict[str, InviteCounts] = field(
@@ -250,6 +254,7 @@ class InviteReport:
         self.all_events = all_events
         self.after = as_utc(after) if after is not None else datetime.now(UTC)
         self.events_read = 0  # every event listed, with or without attendees
+        self.calendars_skipped = 0  # other people's calendars: not migrated, not read
         self.failed_users = 0  # users whose calendars could not be read to the end
         self.by_kind: dict[str, InviteCounts] = {kind: InviteCounts() for kind in KINDS}
         self.by_user: dict[str, InviteCounts] = {}
@@ -310,6 +315,9 @@ class InviteReport:
         found = _Found()
         try:
             for cal in ctx.source.list_calendars(ctx.user):
+                if cal.shared:
+                    found.calendars_skipped += 1  # someone else's: the job leaves it out
+                    continue
                 self._collect_calendar(ctx, cal, found)
         finally:
             # What was read before a listing failed is still part of the answer.
@@ -421,6 +429,7 @@ class InviteReport:
     def _merge(self, user: UserMapping, found: _Found) -> None:
         with self._lock:
             self.events_read += found.events_read
+            self.calendars_skipped += found.calendars_skipped
             self.senders[user.source_id] = user.dest_id
             self.by_user.setdefault(user.source_id, InviteCounts()).merge(found.counted)
             self.everything.merge(found.everything)

@@ -234,6 +234,17 @@ class WorkloadConfig(BaseModel):
     concurrency: int = 4
 
 
+class CalendarWorkloadConfig(WorkloadConfig):
+    # Graph mails an invitation to every attendee of an event it creates with
+    # attendees, from the migrated mailbox, and that cannot be turned off.
+    # "none" (default) migrates every event as an appointment without invitees,
+    # so a run sends no mail; a Microsoft Teams meeting gets "[TEAMS] " before
+    # its subject and the list of its participants in its body. "all" creates
+    # every event with its attendees, as earlier versions did: each migrated
+    # copy of a meeting then invites everybody on it.
+    invitations: Literal["none", "all"] = "none"
+
+
 class FilesWorkloadConfig(WorkloadConfig):
     chunk_size_bytes: int = 10 * 1024 * 1024  # 10 MB
 
@@ -268,7 +279,7 @@ class MailWorkloadConfig(WorkloadConfig):
 
 class WorkloadsConfig(BaseModel):
     contacts: WorkloadConfig = Field(default_factory=WorkloadConfig)
-    calendar: WorkloadConfig = Field(default_factory=WorkloadConfig)
+    calendar: CalendarWorkloadConfig = Field(default_factory=CalendarWorkloadConfig)
     files: FilesWorkloadConfig = Field(default_factory=FilesWorkloadConfig)
     mail: MailWorkloadConfig = Field(default_factory=MailWorkloadConfig)
 

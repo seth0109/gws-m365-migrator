@@ -85,6 +85,25 @@ def _whitelist(src: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
     return {k: src[k] for k in keys if k in src and src[k] is not None}
 
 
+def _event_organizer(event: dict[str, Any]) -> dict[str, str] | None:
+    """The event's `organizer` as `{"name", "address"}`, or None."""
+    organizer = event.get("organizer")
+    who = organizer.get("emailAddress") if isinstance(organizer, dict) else None
+    if not isinstance(who, dict):
+        return None
+    address = who.get("address")
+    if not isinstance(address, str) or not address:
+        return None
+    return {"name": str(who.get("name") or address), "address": address}
+
+
+def _join_url(event: dict[str, Any]) -> str:
+    """The join link of the event's online meeting, if it has one."""
+    meeting = event.get("onlineMeeting")
+    url = meeting.get("joinUrl") if isinstance(meeting, dict) else None
+    return str(url or event.get("onlineMeetingUrl") or "")
+
+
 def _owner(calendar: dict[str, Any]) -> str:
     """Lower-cased address of a calendar's `owner`, or "" when Graph gives none."""
     owner = calendar.get("owner")
@@ -478,4 +497,6 @@ class M365Source(BaseSource):
                 is_organizer=(
                     organizer and not cal.shared if isinstance(organizer, bool) else None
                 ),
+                organizer=_event_organizer(e),
+                online_meeting_url=_join_url(e),
             )

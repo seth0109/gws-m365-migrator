@@ -358,7 +358,7 @@ def build_config_dict(
         "users": users,
         "workloads": {
             "contacts": {"enabled": True, "concurrency": 4},
-            "calendar": {"enabled": True, "concurrency": 4},
+            "calendar": {"enabled": True, "concurrency": 4, "invitations": "none"},
             "files": {"enabled": True, "concurrency": 2},
             "mail": {"enabled": True, "concurrency": 2, "multi_label_policy": "categories"},
         },

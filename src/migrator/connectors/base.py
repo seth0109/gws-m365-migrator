@@ -145,6 +145,12 @@ class SourceEvent:
     # Inventory only: whatever is created at the destination gets the mailbox
     # owner as its organizer.
     is_organizer: bool | None = None
+    # Who organised the event, as the source names them (`{"name", "address"}`,
+    # the shape of a Graph emailAddress), and the join link of the conference
+    # attached to it, whatever the provider. Neither is part of `graph_body`:
+    # the calendar job uses them when it migrates the event without invitees.
+    organizer: dict[str, str] | None = None
+    online_meeting_url: str = ""
 
 
 @dataclass

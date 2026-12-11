@@ -427,6 +427,27 @@ def test_every_calendar_of_the_user_is_read_from_the_start() -> None:
     assert ctx.progress.completed == 3  # and the user's progress row moves
 
 
+def test_a_calendar_that_belongs_to_someone_else_is_not_read() -> None:
+    class _WithBobs(_Src):
+        def list_calendars(self, user: UserMapping) -> list[CalendarRef]:
+            return [
+                CalendarRef("Calendar", "Calendar", primary=True),
+                CalendarRef("Bob", "Bob", shared=True),
+            ]
+
+    cfg = _config()
+    report = _report(cfg, all_events=True)  # even when everything is asked for
+    src = _WithBobs({"alice@old.example": {
+        "Calendar": [_event("e1", "pat@partner.example")],
+        "Bob": [_event("b1", "pat@partner.example"), _event("b2", "sam@vendor.example")],
+    }})
+    report.collect(JobContext(ALICE, src, None, "whatif", cfg))
+    # The calendar job does not migrate it, so nothing in it can send anything.
+    assert _numbers(report) == (1, 1, 0, 1)
+    assert (report.events_read, report.calendars_skipped) == (1, 1)
+    assert src.asked_since == [None]
+
+
 def test_a_user_with_nothing_to_send_is_still_in_the_report() -> None:
     report = _collect([_event("appointment")])
     assert {n: c.emails for n, c in report.by_user.items()} == {"alice@old.example": 0}
@@ -798,6 +819,7 @@ def _run_command(
     *args: str,
     users: tuple[str, ...] = ("alice", "bob"),
     source: dict[str, Any] | None = None,
+    invitations: str | None = None,
 ) -> tuple[int, str]:
     class _Tokens:
         graph_base = "https://graph.microsoft.com/v1.0"
@@ -826,7 +848,10 @@ def _run_command(
         "rate_limits": {
             "graph_requests_per_second": 1000, "graph_requests_per_mailbox_per_minute": 60000,
         },
-        "workloads": {"calendar": {"concurrency": 1}},  # one user after the other
+        "workloads": {"calendar": {
+            "concurrency": 1,  # one user after the other
+            **({"invitations": invitations} if invitations else {}),
+        }},
     }), encoding="utf-8")
     result = CliRunner().invoke(
         app, ["whatif-invites", "--config", str(config), *args], env={"COLUMNS": "400"}
@@ -845,14 +870,19 @@ def test_the_command_counts_upcoming_meetings_of_their_organizer_and_saves_them(
         "Upcoming meetings that the migrated users organise would send 5 invitation email(s), "
         "3 of them to external addresses." in out
     )
-    assert "8 event(s) read in the calendars of 2 user(s)" in out
+    # The calendar Bob shared with Alice is his: it is not migrated with her
+    # mailbox, so it is not read.
+    assert "7 event(s) read in the calendars of 2 user(s)" in out
+    assert "1 calendar(s) on their lists belong to someone else and were not read" in out
     assert "Counted: meetings the user organises that start on or after 20" in out
-    # Her kickoff is over; the review in Bob's calendar and Bob's offsite in the
-    # calendar he shared with her are someone else's.
-    assert "Not counted, of the events with attendees: 1 in the past, 2 organised by" in out
+    # Her kickoff is over; the review in Bob's calendar is Alice's meeting.
+    assert "Not counted, of the events with attendees: 1 in the past, 1 organised by" in out
+    # As the workload is set by default, none of it is sent.
     assert (
-        "The calendar workload does not make this selection. As it is today it creates every "
-        "event with its attendees, which would send 10 email(s), 7 of them external" in out
+        "The calendar workload is set to invite nobody (workloads.calendar.invitations: none): "
+        "it migrates every event as an appointment, so a run sends none of these emails. Set "
+        "to `all` it would create every event with its attendees and send 9 email(s), 6 of "
+        "them external (--all-events lists those)." in out
     )
     assert "Creates a meeting with attendees: invitation 3 5 2 3" in out
     assert "alice@old.example alice@new.example 2 4 2 2" in out
@@ -889,11 +919,34 @@ def test_all_events_counts_what_the_calendar_workload_would_send_today(
 ) -> None:
     code, out = _run_command(tmp_path, monkeypatch, "--all-events")
     assert code == 0
-    assert "A calendar pass would send 10 invitation email(s), 7 of them to external" in out
+    assert (
+        "A calendar pass that invites everybody would send 9 invitation email(s), 6 of them "
+        "to external" in out
+    )
     assert "is created, and sent, once for each of them" in out
     assert "Not counted" not in out and "does not make this selection" not in out
-    assert "Saved to invites_manifest.csv: 10 row(s), one per email" in out
-    assert len(_rows(tmp_path / "invites_manifest.csv")) == 10
+    assert "so a run sends none of these emails." in out and "Set to `all`" not in out
+    assert "Saved to invites_manifest.csv: 9 row(s), one per email" in out
+    assert len(_rows(tmp_path / "invites_manifest.csv")) == 9
+
+
+def test_the_command_says_so_when_the_calendar_workload_is_set_to_invite_everybody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, out = _run_command(tmp_path, monkeypatch, invitations="all")
+    assert code == 0
+    assert "would send 5 invitation email(s), 3 of them to external addresses." in out
+    assert (
+        "The calendar workload does not make this selection. With "
+        "workloads.calendar.invitations: all it creates every event with its attendees, which "
+        "sends 9 email(s), 6 of them external (--all-events lists those)." in out
+    )
+    assert "invite nobody" not in out
+
+    code, out = _run_command(tmp_path, monkeypatch, "--all-events", invitations="all")
+    assert code == 0
+    assert "A calendar pass that invites everybody would send 9 invitation email(s)" in out
+    assert "invite nobody" not in out and "does not make this selection" not in out
 
 
 def test_the_command_takes_one_user_an_output_path_a_date_and_domains_of_your_own(
@@ -909,7 +962,7 @@ def test_the_command_takes_one_user_an_output_path_a_date_and_domains_of_your_ow
     # After the review: only the weekly sync still has occurrences.
     assert "would send 1 invitation email(s), 0 of them to external" in out
     assert "start on or after 2099-03-02 00:00 UTC" in out
-    assert "Not counted, of the events with attendees: 2 in the past, 1 organised by" in out
+    assert "Not counted, of the events with attendees: 2 in the past." in out
     assert "every address in new.example, old.example, vendor.example." in out
     assert out_file.exists() and not (tmp_path / "invites_manifest.csv").exists()
 

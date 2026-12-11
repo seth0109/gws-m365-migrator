@@ -4,6 +4,43 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-11 calendar events without invitees)
+
+- **`workloads.calendar.invitations: none`, the new default: every event is
+  migrated as an appointment, so a calendar run sends no mail.** Graph mails
+  an invitation to every attendee of an event it creates with attendees and
+  that cannot be configured (seen live on a cutover: every attendee of every
+  migrated event was invited again, by each migrated copy). `calendar_job`
+  now writes every body through `transform/appointments.py:as_appointment`:
+  no `attendees`, none of the meeting-only properties, everything else as it
+  was. That covers creates, a delta's PATCH and changed occurrences. A
+  Microsoft Teams meeting (a join link in the body, in the location, or on
+  the conference the source attaches: `SourceEvent.online_meeting_url`) gets
+  `[TEAMS] ` before its subject and its participants, organizer first
+  (`SourceEvent.organizer`), at the end of its body, on every copy. Other
+  conferences, Google Meet included, are deliberately not looked at.
+  `invitations: all` keeps the earlier behaviour. The in-between mode that
+  was planned (invitations only for upcoming meetings the user organises,
+  nothing migrated for a meeting a migrated colleague organises) was
+  dropped. `whatif` notes what becomes of each event's invitees, and
+  `whatif-invites` says which mode the config asks for.
+- **Meeting copies from earlier runs are left alone.** They have invitees
+  and the mailbox owner as organizer, so a PATCH or DELETE of one notifies
+  people. In `none` mode the job asks the destination whether a copy has
+  invitees before it updates it, deletes it for a cancelled source event, or
+  changes an occurrence of it, and leaves it as it is when it has (logged,
+  not a failure, the cursor is not held). Removing them is an open item.
+- **A calendar that belongs to someone else is no longer migrated** (was an
+  open item), in either mode: Microsoft 365 by the calendar's `owner`,
+  Google by a secondary calendar's `dataOwner` (not `accessRole`, which only
+  says who may manage it) or by a calendar id that is another account's
+  address. `whatif-invites` does not read those calendars either.
+  **Unverified against a live tenant:** all of this rests on tests and on
+  the Graph and Google reference pages. In particular no real event made by
+  the Teams add-on for Google Calendar has been read, so where it keeps its
+  join link (description or `conferenceData`) is covered both ways but
+  confirmed in neither.
+
 ## Recently completed (2026-12-11 attachments over 3 MB saved to OneDrive)
 
 - **`workloads.mail.oversize_attachments: onedrive` puts the attachments a
@@ -74,7 +111,8 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
   `--all-events` counts what the calendar job sends as it is today (every
   event it creates with attendees), and that figure is printed next to the
   default one either way, since **the calendar job itself does not make
-  this selection** (open item below). Internal = a mapped account or a
+  this selection** (it now invites nobody by default: see the
+  calendar section above). Internal = a mapped account or a
   domain a mapping names (`--internal-domain` adds others; the tenant's
   verified domains are not read). Prints totals, the events left out and
   why, a per-sender table and the external domains, and saves one row per
@@ -429,39 +467,49 @@ Found on a live commercial → GCC High cutover.
   the catch-up saves every attachment over 3 MB of the message, which in
   `mime` mode can include an inline image the message itself still carries.
 
-- **Creating events with attendees sends invitations — confirmed live
-  (2026-12-11): do not run `calendar` into a tenant whose users are live.**
-  A calendar full pass after a cutover sent a meeting invitation to every
-  attendee of every migrated event. Microsoft's `Create event` page: "When
-  you create an event that includes attendees, the server sends invitations
-  to all attendees ... and can't be configured." `_map_event` and the M365
-  `_EVENT_FIELDS` both carry attendees, and the identity remap makes those
-  addresses live. Every event is also recreated with the mailbox owner as
-  organizer, including meetings someone else organised, so a later edit or
-  delete of the copy (by the user, or by a delta's PATCH / DELETE) notifies
-  the attendees again. Until this is changed, set
-  `workloads.calendar.enabled: false` for post-cutover runs; `migrator
-  whatif-invites --all-events` counts what a pass would send (see Recently
-  completed).
-  **Change adds (design not settled):** migrate events as appointments
-  without attendees (names kept in the body) by default, optionally keeping
-  attendees only on upcoming meetings the migrated user organised. That
-  subset is what `whatif-invites` counts by default, and `is_organizer` is
-  on `SourceEvent` for it; `calendar_job` does not use either yet.
+- **Meeting copies that earlier runs created with invitees are still in
+  the destination mailboxes.** They were created before
+  `invitations: none`, with the mailbox owner as organizer and every
+  attendee invited. The job now leaves them alone, but a user who edits or
+  deletes one in Outlook notifies its invitees in their own name, and a
+  source event that changes or is cancelled is no longer reflected in them.
+  Graph's `event: delete` page says deleting a meeting from its organizer's
+  calendar sends a cancellation, `event: update` that an attendee change
+  sends an update, `Remove-CalendarEvents` always cancels, and none of the
+  three offers a way to turn that off. `event: permanentDelete` (v1.0,
+  application `Calendars.ReadWrite`, not in the US Government clouds) does
+  not say whether it notifies anyone: untested.
+  **Change adds:** try `permanentDelete` on a pilot mailbox with one test
+  invitee. If nothing is sent: a `calendar-reset` command that lists those
+  copies and, with `--apply`, removes them and their state rows, so the
+  next pass recreates them as appointments. If a cancellation is sent,
+  they stay. Either way what the invitations of those runs put on other
+  people's calendars can only be removed by a cancellation.
 
-- **Calendars other people shared with a user are migrated as that user's
-  own.** `list_calendars` returns every calendar on the user's list. With
-  Google that includes colleagues' calendars the user subscribed to, and
-  holiday and resource calendars (only the contacts calendar is skipped);
-  with Microsoft 365, by the calendar resource page, the ones shared with
-  them (`owner` is the person who shared it). `calendar_job` recreates each
-  as a calendar in the user's new mailbox, events and attendees included, so
-  a colleague's meetings are created, and invitations sent, once more for
-  every subscriber. Found while adding the organizer to `whatif-invites`:
-  its default count leaves these events out, `--all-events` includes them.
-  Not verified against a live tenant. **Change adds:** skip calendars the
-  user does not own (Google `accessRole` other than `owner`, Graph `owner`
-  other than the user), or migrate them only on request.
+- **A meeting without a Teams link loses its invitee list without a
+  trace.** By decision: only Teams meetings get `[TEAMS] ` and the
+  participants in their body (`as_appointment`). An in-person meeting, or a
+  Google Meet one, becomes a plain appointment and nothing at the
+  destination says who was on it. **Change adds (if wanted):** an option to
+  list the participants on every event that had invitees.
+
+- **Nobody is told about a migrated meeting, and no meeting is one event
+  any more.** Each person's copy is a separate appointment: an organizer
+  can no longer update or cancel for everybody, and responses are gone.
+  For an upcoming meeting the organizer has to send a new one, after which
+  invitees have both the appointment and the meeting. `whatif-invites`
+  lists those meetings (its default selection) but says nothing about which
+  are Teams meetings. **Change adds:** a `teams_meeting` column there, and
+  optionally removing a user's appointment copy when the same meeting
+  arrives as a real invitation (matching is the hard part: the new meeting
+  has a new id).
+
+- **Google holiday, room and imported calendars are still migrated as
+  calendars of the user.** Only calendars that belong to another person
+  are skipped (`_someone_elses`). A room calendar the user subscribed to is
+  recreated in their mailbox with the room's bookings as appointments.
+  **Change adds:** skip `@resource.calendar.google.com` calendars, and
+  decide whether holiday calendars are wanted (Outlook has its own).
 
 - **`cleanup-incomplete` and `dedupe`: what they do not reach.** (a) An
   import that failed on a timeout logged no URL, and the failed extra folder

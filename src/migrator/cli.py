@@ -382,7 +382,7 @@ def whatif_invites(
         all_events=all_events, after=after,
     )
 
-    _print_invite_report(report)
+    _print_invite_report(report, cfg.workloads.calendar.invitations)
     console.print(
         f"Saved to {escape(str(output))}: {report.total.emails:,} row(s), one per email, "
         "with the sender and the recipient both as the source names them and as the "
@@ -397,7 +397,7 @@ def whatif_invites(
         raise typer.Exit(1)
 
 
-def _print_invite_report(report: InviteReport) -> None:
+def _print_invite_report(report: InviteReport, invitations: str) -> None:
     from rich import box
     from rich.markup import escape
     from rich.table import Table
@@ -417,7 +417,7 @@ def _print_invite_report(report: InviteReport) -> None:
 
     sent = report.by_kind[INVITATION]
     subject = (
-        "A calendar pass" if report.all_events
+        "A calendar pass that invites everybody" if report.all_events
         else "Upcoming meetings that the migrated users organise"
     )
     console.print(
@@ -428,6 +428,14 @@ def _print_invite_report(report: InviteReport) -> None:
     read = (
         f"{report.events_read:,} event(s) read in the calendars of {len(report.by_user)} "
         "user(s). One email is one attendee of one event."
+    )
+    if report.calendars_skipped:
+        read += (
+            f" {report.calendars_skipped:,} calendar(s) on their lists belong to someone "
+            "else and were not read: the calendar workload does not migrate those."
+        )
+    every = (
+        f"{report.everything.emails:,} email(s), {report.everything.external:,} of them external"
     )
     if report.all_events:
         console.print(
@@ -448,11 +456,21 @@ def _print_invite_report(report: InviteReport) -> None:
         if left_out:
             console.print(f"Not counted, of the events with attendees: {left_out}.",
                           highlight=False)
+    if invitations == "none":
         console.print(
-            "[yellow]The calendar workload does not make this selection. As it is today it "
-            f"creates every event with its attendees, which would send "
-            f"{report.everything.emails:,} email(s), {report.everything.external:,} of them "
-            "external (--all-events lists those).",
+            "[yellow]The calendar workload is set to invite nobody "
+            "(workloads.calendar.invitations: none): it migrates every event as an "
+            "appointment, so a run sends none of these emails."
+            + ("" if report.all_events else
+               f" Set to `all` it would create every event with its attendees and send {every} "
+               "(--all-events lists those)."),
+            highlight=False,
+        )
+    elif not report.all_events:
+        console.print(
+            "[yellow]The calendar workload does not make this selection. With "
+            "workloads.calendar.invitations: all it creates every event with its attendees, "
+            f"which sends {every} (--all-events lists those).",
             highlight=False,
         )
 

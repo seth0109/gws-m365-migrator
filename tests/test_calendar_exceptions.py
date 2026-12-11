@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from migrator.microsoft.calendar import _instance_matches, _to_utc, find_instance
-from migrator.state.db import init_db, session_scope, upsert_item
+from migrator.state.db import get_item_state, init_db, session_scope, upsert_item
 from migrator.transform.identities import IdentityMap
-from migrator.workloads.calendar_job import _apply_exception
+from migrator.workloads.calendar_job import _apply_exception, _Writing
 
 # ── instance matching ─────────────────────────────────────────────────────────
 
@@ -144,3 +144,73 @@ def test_apply_exception_fails_without_migrated_master(tmp_path: Path) -> None:
         gc, "ms-uid", "a@old.com", "calendar:cal1", _exception_event(), IdentityMap([])  # type: ignore[arg-type]
     )
     assert not ok  # counted as failure -> cursor held back
+
+
+# ── nobody is invited (workloads.calendar.invitations: none) ──────────────────
+
+
+class _SeriesGC(_InstancesGC):
+    """Also answers whether the series at the destination has invitees."""
+
+    def __init__(self, instances: list[dict[str, Any]], invitees: int = 0) -> None:
+        super().__init__(instances)
+        self.invitees = invitees
+        self.asked: list[str] = []
+
+    def get(self, path: str, user_key: str | None = None, **kwargs: Any) -> dict[str, Any]:
+        if path.endswith("/instances"):
+            return super().get(path, user_key, **kwargs)
+        self.asked.append(path)
+        attendee = {"emailAddress": {"address": "pat@partner.example"}}
+        return {"id": path.rsplit("/", 1)[1], "attendees": [attendee] * self.invitees}
+
+
+def _moved_with_attendees() -> Any:
+    event = _exception_event()
+    event.graph_body["attendees"] = [
+        {"emailAddress": {"address": "pat@partner.example", "name": "Pat"}, "type": "required"},
+    ]
+    return event
+
+
+def test_a_changed_occurrence_is_written_without_invitees(tmp_path: Path) -> None:
+    _seed_master(tmp_path)
+    gc = _SeriesGC([{"id": "occ-1", "start": {"dateTime": "2026-03-10T16:00:00.0000000"}}])
+    writing = _Writing(gc, "ms-uid", IdentityMap([]), appointments=True)  # type: ignore[arg-type]
+    assert _apply_exception(
+        gc, "ms-uid", "a@old.com", "calendar:cal1", _moved_with_attendees(), writing  # type: ignore[arg-type]
+    )
+    assert gc.patched == [("/users/ms-uid/events/occ-1", {"subject": "Moved meeting"})]
+    assert gc.asked == ["/users/ms-uid/events/master-dest"] and writing.kept == []
+
+
+def test_occurrences_of_a_series_with_invitees_from_an_earlier_run_are_left_alone(
+    tmp_path: Path,
+) -> None:
+    """Changing or deleting an occurrence of a meeting notifies its invitees."""
+    _seed_master(tmp_path)
+    gc = _SeriesGC(
+        [{"id": "occ-1", "start": {"dateTime": "2026-03-10T16:00:00.0000000"}}], invitees=2
+    )
+    writing = _Writing(gc, "ms-uid", IdentityMap([]), appointments=True)  # type: ignore[arg-type]
+    moved, dropped = _moved_with_attendees(), _exception_event(cancelled=True)
+    dropped.source_id = "master-src_dropped"
+    for event in (moved, dropped):
+        # Not a failure: the cursor is not held back for it.
+        assert _apply_exception(gc, "ms-uid", "a@old.com", "calendar:cal1", event, writing)  # type: ignore[arg-type]
+    assert gc.patched == [] and gc.deleted == []
+    assert writing.kept == [moved.source_id, dropped.source_id]
+    assert gc.asked == ["/users/ms-uid/events/master-dest"]  # the series is asked about once
+    with session_scope() as s:  # nothing is recorded as applied
+        assert get_item_state(s, "a@old.com", "calendar:cal1", moved.source_id) is None
+
+
+def test_with_attendees_asked_for_the_series_is_not_looked_at(tmp_path: Path) -> None:
+    _seed_master(tmp_path)
+    gc = _SeriesGC(
+        [{"id": "occ-1", "start": {"dateTime": "2026-03-10T16:00:00.0000000"}}], invitees=2
+    )
+    assert _apply_exception(
+        gc, "ms-uid", "a@old.com", "calendar:cal1", _moved_with_attendees(), IdentityMap([])  # type: ignore[arg-type]
+    )
+    assert gc.asked == [] and "attendees" in gc.patched[0][1]

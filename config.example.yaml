@@ -153,6 +153,15 @@ workloads:
   calendar:
     enabled: true
     concurrency: 4
+    # Microsoft Graph mails an invitation to every attendee of an event it
+    # creates with attendees, from the migrated mailbox, and that cannot be
+    # switched off. "none" (default) migrates every event as an appointment
+    # without invitees, so a run sends no mail; a Microsoft Teams meeting gets
+    # "[TEAMS] " before its subject and the list of its participants in its
+    # description. "all" creates every event with its attendees: each migrated
+    # copy of a meeting then invites everybody on it (size that first with
+    # `migrator whatif-invites --all-events`).
+    invitations: none
   files:
     enabled: true
     concurrency: 2
