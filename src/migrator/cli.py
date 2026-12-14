@@ -870,8 +870,23 @@ def dedupe_calendar(
             "no record of (default: only list them)",
         ),
     ] = False,
+    invitations: Annotated[
+        bool,
+        typer.Option(
+            "--invitations",
+            help="Also take the invitations that a migrated copy of a meeting sent to a "
+            "migrated colleague, where the colleague's own copy is next to it: declined "
+            "without a response to the organizer",
+        ),
+    ] = False,
+    limit: Annotated[
+        int | None,
+        typer.Option(
+            "--limit", min=1, help="With --delete: remove at most this many copies in this run"
+        ),
+    ] = None,
 ) -> None:
-    """List duplicate events in destination calendars; with --delete, delete
+    """List duplicate events in destination calendars; with --delete, remove
     the extra copies nobody is notified about.
 
     Two events are duplicates when they are in the same calendar and have the
@@ -879,6 +894,11 @@ def dedupe_calendar(
     invitees is never deleted (its invitees would get a cancellation), nor is
     the copy the state database records. A deleted event is not known to be
     recoverable: run it without --delete first and read the list.
+
+    --invitations adds the invitations an earlier calendar pass caused: each
+    meeting it wrote with invitees invited the colleagues on it again. Such an
+    invitation is declined without a response, so its organizer is not told.
+    Try it with --user and --limit 1 first.
     """
     from rich.markup import escape
 
@@ -889,7 +909,8 @@ def dedupe_calendar(
     try:
         with orch.dest_graph_client() as gc:
             result = found.dedupe_calendars(
-                orch.config, gc, users, delete=delete, detail=output
+                orch.config, gc, users,
+                delete=delete, invitations=invitations, limit=limit, detail=output,
             )
     except httpx.HTTPStatusError as exc:  # e.g. the app may not read the directory
         console.print(f"[red]{escape(_explain_graph_error(exc))}")
@@ -917,29 +938,48 @@ def dedupe_calendar(
             )
         if len(busiest) > shown:
             console.print(f"  and {len(busiest) - shown} more mailbox(es)", highlight=False)
+    def invitations_among(count: int) -> str:
+        return (
+            f" ({count:,} of them invitations a migrated copy sent: declined without a "
+            "response, not deleted)"
+            if count else ""
+        )
+
     wording = {
-        found.REMOVE: "[bold]{n}[/bold] can be deleted: no invitees, and not a copy the "
-        "migration recorded",
-        found.REMOVED: "[green]{n} deleted",
+        found.REMOVE: "[bold]{n}[/bold] not removed in this run: the --limit was reached"
+        if delete else
+        "[bold]{n}[/bold] can be removed without anybody being notified"
+        + invitations_among(result.to_decline),
+        found.REMOVED: "[green]{n} removed[/green]" + invitations_among(result.declined),
         found.GONE: "{n} no longer there: deleted since the calendar was listed",
-        found.KEPT_INVITEES: "[yellow]{n} kept: they have invitees, and deleting a meeting "
-        "sends its invitees a cancellation",
+        found.KEPT_INVITEES: "[yellow]{n} kept: meetings with invitees, which are never "
+        "deleted (a deleted meeting sends its invitees a cancellation)",
         found.KEPT_RECORDED: "[yellow]{n} kept: the state database records them as migrated "
         "copies, which the calendar job still updates",
-        found.FAILED: "[red]{n} could not be checked or deleted; see the lines above",
+        found.FAILED: "[red]{n} could not be checked or removed; see the lines above",
     }
     for outcome in found.OUTCOMES:
         if result.outcomes[outcome]:
             count = f"{result.outcomes[outcome]:,}"
             console.print("  " + wording[outcome].replace("{n}", count), highlight=False)
+    if result.invitations_kept:
+        console.print(
+            f"  {result.invitations_kept:,} of the kept ones are invitations from someone else"
+            + (
+                "; the list says why each stays." if invitations else
+                ". Add --invitations to see which of them a migrated copy of the meeting "
+                "sent: those can be declined without a response."
+            ),
+            highlight=False,
+        )
     if result.extra:
         console.print(
             f"Each event, its copies and what becomes of each are in {escape(str(output))}.",
             highlight=False,
         )
-    if result.outcomes[found.REMOVE]:
+    if result.outcomes[found.REMOVE] and not delete:
         console.print(
-            "Nothing was changed. Run the command again with --delete to delete the copies "
+            "Nothing was changed. Run the command again with --delete to remove the copies "
             "that can be; a deleted event is not known to be recoverable, so read the list "
             "first."
         )

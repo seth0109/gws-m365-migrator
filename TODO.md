@@ -26,10 +26,23 @@ This file is the single source of truth for the backlog (`CLAUDE.md` points here
   stay is checked to still exist. Calendars that belong to someone else or
   are read-only are not read. Each delete is logged. (`dedupe_calendar.py`,
   the reads in `microsoft/calendar.py`, `state/db.py:recorded_event_ids`.)
+- **`--invitations` declines the invitations a migrated copy sent.** The
+  first list run on the live tenant found 352 extra copies, 323 of them one
+  pattern: the one mailbox that had been migrated with invitees had invited
+  21 colleagues to every meeting again, and each invitation sat next to the
+  colleague's own migrated copy. Those are taken off the invitee's calendar
+  with `event: decline` and `sendResponse: false`, which the page describes
+  as no response being sent to the organizer; never with a delete. Only
+  when the organizer is a migrated account whose calendar holds a recorded
+  event with the same `iCalUId` (a migrated copy sent it, not the organizer
+  in person) and the mailbox's own recorded copy is next to it. The own
+  copy of a Teams meeting is found although the job renamed it (`[TEAMS] `).
+  `--limit <n>` stops a run after n removals, for a first try on one event.
 - Tests: `tests/test_dedupe_calendar.py`, against a tenant model behind a
   real `GraphClient` that fails the test on a delete that would notify
-  anybody. **Not run against a live tenant**: see the open item on what it
-  does not reach.
+  anybody and on a decline that would send a response. **The list has run
+  against the live tenant; `--delete` and `--invitations` have not**: see
+  the open item on what it does not reach.
 
 ## Recently completed (2026-12-11 calendar events without invitees)
 
@@ -517,14 +530,21 @@ Found on a live commercial → GCC High cutover.
   whether it is the owner's copy or an invitation a colleague's copy sent)
   and deletes none of them.
 
-- **`dedupe-calendar`: what it does not reach.** (a) Duplicates that have
-  invitees stay, which is every duplicate the runs with invitees made: a
-  mailbox's own copy next to the invitations its colleagues' copies sent.
-  Whether deleting an invitation from an *attendee's* calendar tells the
-  organizer anything is not on Graph's `event: delete` page. **Change adds:**
-  try it on a pilot mailbox with one test invitee (the same test as
-  `permanentDelete` above); if nothing is sent, let `--delete` take the
-  copies with `is_organizer: no` whose organizer is a migrated account.
+- **`dedupe-calendar`: what it does not reach.** (a) `--invitations` is
+  unverified live in three points: that an invitee's and the organizer's
+  copy of a meeting carry the same `iCalUId` (if not, every invitation is
+  listed as "sent in person" and kept); that a decline with
+  `sendResponse: false` reaches the organizer in no form; and where the
+  declined event goes, which the page does not say (a mailbox set to keep
+  declined events would still show it, and the next run would decline it
+  again). Left as they are: an invitation without a recorded copy of the
+  owner's own next to it (a meeting the owner had declined at the source,
+  or whose own copy failed), the invitation *emails* in people's inboxes
+  (accepting one puts the event back), the meeting copies that sent them
+  (previous item), and the same meeting twice with invitees in its
+  organizer's own calendar. **Change adds:** after the first live run,
+  record here what was seen; then decide about invitations without an own
+  copy.
   (b) Two copies the state database both records stay (the source has the
   event twice, or two mappings into one account). (c) A recorded appointment
   next to a live meeting of the same event (an organizer outside the

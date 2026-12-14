@@ -5,18 +5,23 @@ It runs against a stateful model of a destination tenant behind a real
 `GraphClient`, so every request is checked: which mailbox, which `$select`,
 and above all what is deleted. The model fails the test on a DELETE of an
 event that has invitees, of a series with a changed occurrence that has, and
-of a series whose occurrences were not asked for first — and on any write that
-is not the DELETE of an event.
+of a series whose occurrences were not asked for first, on a decline that
+would send a response or that its organizer makes — and on any other write.
 
 Covered: what makes two events the same, which copies always stay (invitees,
 a record in the state database), the calendars that are not read, a listing
 that returns one event twice, an event that changes or goes between the
 listing and the delete, a refused delete, an unreadable mailbox, and the
-command's output and exit code.
+command's output and exit code. And `invitations=True`: an invitation that a
+migrated copy of a meeting sent is declined without a response when the
+owner's own migrated copy is next to it (a Teams meeting's copy included,
+which the calendar job renamed), every other invitation is left alone, the
+organizer's calendars are read once, and `limit` stops a run early.
 """
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +68,7 @@ class _Tenant:
         self.calendars: dict[str, dict[str, dict[str, Any]]] = {}
         self.events: dict[str, dict[str, dict[str, Any]]] = {}
         self.deleted: list[tuple[str, str]] = []  # (account id, event id)
+        self.declined: list[tuple[str, str]] = []  # (account id, event id), quietly
         self.refuse_deletes: set[str] = set()  # event ids whose delete is a 403
         self.unreadable: set[str] = set()  # account ids whose calendars cannot be listed
         self.vanishing: set[str] = set()  # event ids that are gone once listed
@@ -110,6 +116,7 @@ class _Tenant:
         location: str = "Room 4",
         preview: str = "Numbers for the fourth quarter",
         exceptions: tuple[tuple[dict[str, Any], ...], ...] = (),
+        uid: str | None = None,
     ) -> str:
         mine = next(n for n, o in self.accounts.items() if o == oid)
         self.events[oid][event_id] = {
@@ -125,7 +132,7 @@ class _Tenant:
             "organizer": {"emailAddress": {"address": organizer or mine}},
             "isOrganizer": organizer in (None, mine),
             "createdDateTime": created,
-            "iCalUId": f"uid-{event_id}",
+            "iCalUId": uid or f"uid-{event_id}",
             "body": {"content": "never asked for"},
             "_calendar": calendar,
             # One entry for each changed occurrence: who is on it.
@@ -163,7 +170,10 @@ class _Tenant:
         if parts[2] == "calendars":
             assert req.method == "GET", f"a calendar was written to: {req.method} {req.url}"
             return self._calendars(req, oid, parts[3:])
-        assert parts[2] == "events" and len(parts) == 4, req.url
+        assert parts[2] == "events", req.url
+        if parts[4:] == ["decline"]:
+            return self._decline(req, oid, parts[3])
+        assert len(parts) == 4, req.url
         return self._event(req, oid, parts[3])
 
     def _calendars(self, req: httpx.Request, oid: str, rest: list[str]) -> httpx.Response:
@@ -178,12 +188,14 @@ class _Tenant:
         assert rest[0] in self.calendars[oid] and rest[1:] == ["events"], req.url
         skip = int(req.url.params.get("$skip", "0"))
         if not skip:
-            assert req.url.params["$select"] == LISTED_EVENT_PROPERTIES
+            # Everything that is compared, or only what tells who sent an invitation.
+            assert req.url.params["$select"] in (LISTED_EVENT_PROPERTIES, "id,iCalUId")
             assert req.url.params["$top"] == "50"
+            self._select = req.url.params["$select"]
         held = [e for e in self.events[oid].values() if e["_calendar"] == rest[0]]
         size = self.page or max(len(held), 1)
         body: dict[str, Any] = {
-            "value": [_selected(e, LISTED_EVENT_PROPERTIES) for e in held[skip:skip + size]]
+            "value": [_selected(e, self._select) for e in held[skip:skip + size]]
         }
         if skip + size < len(held):
             following = skip + size - (1 if self.overlap else 0)
@@ -194,6 +206,20 @@ class _Tenant:
             for invited in self.invited_later & set(self.events[oid]):
                 self.events[oid][invited]["attendees"] = [CAROL]
         return httpx.Response(200, json=body)
+
+    def _decline(self, req: httpx.Request, oid: str, event_id: str) -> httpx.Response:
+        event = self.events[oid].get(event_id)
+        if event is None:
+            return _error(404, "ErrorItemNotFound")
+        assert req.method == "POST", f"{req.method} {req.url}"
+        # Anything else and Exchange mails the organizer a response.
+        assert json.loads(req.content) == {"sendResponse": False}
+        assert event["isOrganizer"] is False, f"declined by its own organizer: {event_id}"
+        if event_id in self.refuse_deletes:
+            return _error(403, "ErrorAccessDenied")
+        del self.events[oid][event_id]
+        self.declined.append((oid, event_id))
+        return httpx.Response(202)
 
     def _event(self, req: httpx.Request, oid: str, event_id: str) -> httpx.Response:
         event = self.events[oid].get(event_id)
@@ -541,7 +567,7 @@ def test_a_series_whose_occurrences_cannot_be_asked_for_is_not_deleted(
     tenant.no_expand = True
     out = tmp_path / "list.csv"
 
-    for delete, verb in ((False, "check"), (True, "delete")):
+    for delete, verb in ((False, "check"), (True, "remove")):
         result = dc.dedupe_calendars(cfg, _gc(tenant), delete=delete, detail=out)
         assert result.outcomes == {dc.FAILED: 1} and tenant.writes() == []
         assert f"Could not {verb} a copy of 'Budget review'" in caplog.text
@@ -635,7 +661,7 @@ def test_a_refused_delete_is_counted_and_the_run_goes_on(
     assert result.outcomes == {dc.FAILED: 1, dc.REMOVED: 2}
     assert tenant.deleted == [(oid, "E-third"), (oid, "E-series2")]
     assert [r["action"] for r in _rows(out) if r["event_id"] == "E-again"] == ["failed"]
-    assert f"Could not delete a copy of 'Budget review' (2026-11-03T15:00:00.0000000) in " \
+    assert f"Could not remove a copy of 'Budget review' (2026-11-03T15:00:00.0000000) in " \
            f"calendar 'Calendar' of {ADAM}" in caplog.text
 
 
@@ -693,6 +719,212 @@ def test_an_account_the_state_database_knows_nothing_of_is_pointed_out(
     assert f"{BEA}: the state database" not in caplog.text
 
 
+# ── invitations a migrated copy sent ──────────────────────────────────────── #
+
+
+def _invited(tmp_path: Path) -> tuple[Config, _Tenant, str, str]:
+    """Adam's calendar was migrated with invitees: each of his copies invited
+    Bea again. Bea's own calendar was migrated afterwards, without invitees."""
+    cfg = _setup(tmp_path)
+    tenant = _Tenant()
+    adam, bea = tenant.account(ADAM), tenant.account(BEA)
+    for n, subject in enumerate(("Budget review", "Planning", "Offsite"), start=1):
+        tenant.event(adam, f"A-{n}", subject=subject, attendees=(CAROL,), uid=f"meeting-{n}")
+        _state("adam@src", f"SA-{n}", "done", f"A-{n}")
+        tenant.event(bea, f"B-inv{n}", subject=subject, attendees=(CAROL,), organizer=ADAM,
+                     uid=f"meeting-{n}")
+        tenant.event(bea, f"B-own{n}", subject=subject, created="2026-12-14T10:00:00Z")
+        _state("bea@src", f"SB-{n}", "done", f"B-own{n}")
+    return cfg, tenant, adam, bea
+
+
+def test_invitations_are_left_alone_unless_asked_for(tmp_path: Path) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    out = tmp_path / "list.csv"
+    result = dc.dedupe_calendars(cfg, _gc(tenant), delete=True, detail=out)
+    assert result.outcomes == {dc.KEPT_INVITEES: 3}
+    assert (result.invitations_kept, result.to_decline, result.declined) == (3, 0, 0)
+    assert tenant.writes() == [] and not tenant.asked("/decline")
+    assert {r["why"] for r in _rows(out) if r["action"] == dc.KEPT_INVITEES} == {dc.INVITED_HERE}
+
+
+def test_an_invitation_a_migrated_copy_sent_is_declined_without_a_response(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    out = tmp_path / "list.csv"
+
+    listed = dc.dedupe_calendars(cfg, _gc(tenant), invitations=True, detail=out)
+    assert listed.outcomes == {dc.REMOVE: 3}
+    assert (listed.to_decline, listed.declined) == (3, 0)
+    assert tenant.writes() == []
+    assert _rows(out)[1]["why"] == (
+        f"would be declined without a response: the migrated copy of {ADAM} sent it"
+    )
+
+    with caplog.at_level("INFO"):
+        result = dc.dedupe_calendars(cfg, _gc(tenant), delete=True, invitations=True, detail=out)
+    assert result.outcomes == {dc.REMOVED: 3}
+    assert (result.to_decline, result.declined) == (0, 3)
+    # Declined, never deleted; the model refuses a decline that would send a response.
+    assert tenant.writes() == [
+        f"POST /v1.0/users/{bea}/events/B-inv{n}/decline" for n in (1, 2, 3)
+    ]
+    assert tenant.held(bea) == ["B-own1", "B-own2", "B-own3"]
+    assert tenant.held(adam) == ["A-1", "A-2", "A-3"]  # the copies that sent them are not touched
+    assert [(r["event_id"], r["action"], r["why"]) for r in _rows(out)][:2] == [
+        ("B-own1", "keep", dc.IS_RECORDED),
+        ("B-inv1", "removed", f"declined without a response to {ADAM}"),
+    ]
+    assert f"Declined, without a response to {ADAM}, the invitation to 'Budget review'" \
+        in caplog.text
+    # Adam's calendar was listed once for all three, and only for who sent what.
+    sender = [r for r in tenant.asked(f"{adam}/calendars/C-main/events")]
+    assert [r.url.params["$select"] for r in sender].count("id,iCalUId") == 2  # one for each run
+
+
+def test_an_invitation_nothing_proves_the_migration_sent_is_left(tmp_path: Path) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    # Adam invited Bea to this one himself, in the new tenant: no copy of his is on record.
+    tenant.event(adam, "A-real", subject="Kick-off", attendees=(CAROL,), uid="meeting-real")
+    tenant.event(bea, "B-real", subject="Kick-off", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-real")
+    tenant.event(bea, "B-own-real", subject="Kick-off")
+    _state("bea@src", "SB-real", "done", "B-own-real")
+    # From outside the migrated accounts.
+    tenant.event(bea, "B-ext", subject="Audit", attendees=(CAROL,), organizer="carol@other.example")
+    tenant.event(bea, "B-own-ext", subject="Audit")
+    _state("bea@src", "SB-ext", "done", "B-own-ext")
+    # A migrated copy sent it, but Bea has no migrated copy of her own of it.
+    tenant.event(adam, "A-4", subject="Retro", attendees=(CAROL,), uid="meeting-4")
+    _state("adam@src", "SA-4", "done", "A-4")
+    tenant.event(bea, "B-inv4", subject="Retro", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-4")
+    tenant.event(bea, "B-plain4", subject="Retro", created="2026-11-01T10:00:00Z")
+    out = tmp_path / "list.csv"
+
+    result = dc.dedupe_calendars(cfg, _gc(tenant), delete=True, invitations=True, detail=out)
+    assert tenant.declined == [(bea, "B-inv1"), (bea, "B-inv2"), (bea, "B-inv3")]
+    why = {r["event_id"]: (r["action"], r["why"]) for r in _rows(out)}
+    assert why["B-real"] == (dc.KEPT_INVITEES, dc.SENT_IN_PERSON)
+    assert why["B-ext"] == (dc.KEPT_INVITEES, dc.NOT_MIGRATED)
+    # The plain copy next to the meeting goes as before; the invitation stays.
+    assert why["B-inv4"] == ("keep", dc.HAS_INVITEES) and why["B-plain4"][0] == "removed"
+    assert (result.invitations_kept, result.declined) == (2, 3)
+    assert tenant.held(bea) == [
+        "B-ext", "B-inv4", "B-own-ext", "B-own-real", "B-own1", "B-own2", "B-own3", "B-real",
+    ]
+
+
+def test_an_invitation_is_left_when_the_copy_next_to_it_is_not_on_record(tmp_path: Path) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    tenant.event(adam, "A-5", subject="Retro", attendees=(CAROL,), uid="meeting-5")
+    _state("adam@src", "SA-5", "done", "A-5")
+    tenant.event(bea, "B-inv5", subject="Retro", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-5")
+    # Bea's own invitation to the same meeting from someone else's hand: two meetings.
+    tenant.event(bea, "B-other5", subject="Retro", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-5b", created="2026-11-01T10:00:00Z")
+    out = tmp_path / "list.csv"
+    dc.dedupe_calendars(cfg, _gc(tenant), delete=True, invitations=True, detail=out)
+    why = {r["event_id"]: (r["action"], r["why"]) for r in _rows(out)}
+    assert why["B-other5"][0] == "keep" and why["B-inv5"] == (dc.KEPT_INVITEES, dc.NO_OWN_COPY)
+    assert (bea, "B-inv5") not in tenant.declined
+
+
+def test_the_own_copy_of_a_teams_meeting_is_found_under_its_new_subject(tmp_path: Path) -> None:
+    cfg = _setup(tmp_path)
+    tenant = _Tenant()
+    adam, bea = tenant.account(ADAM), tenant.account(BEA)
+    tenant.event(adam, "A-1", subject="Weekly sync", attendees=(CAROL,), uid="meeting-1",
+                 recurrence=WEEKLY)
+    _state("adam@src", "SA-1", "done", "A-1")
+    tenant.event(bea, "B-inv", subject="Weekly sync", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-1", recurrence=WEEKLY, preview="Join the meeting")
+    # Bea's own copy, as the calendar job writes a Teams meeting without invitees.
+    tenant.event(bea, "B-own", subject="[TEAMS] Weekly sync", recurrence=WEEKLY,
+                 preview="Join the meeting Participants of the original meeting")
+    _state("bea@src", "SB-1", "done", "B-own")
+    # Same subject and hour, but neither an invitation nor a migrated copy: not part of it.
+    tenant.event(bea, "B-note", subject="Weekly sync", recurrence=WEEKLY, preview="My notes")
+    # Another day: not the same meeting.
+    tenant.event(bea, "B-inv-other", subject="Weekly sync", attendees=(CAROL,), organizer=ADAM,
+                 uid="meeting-1", start="2026-11-10T15:00:00.0000000",
+                 end="2026-11-10T16:00:00.0000000")
+    out = tmp_path / "list.csv"
+
+    listed = dc.dedupe_calendars(cfg, _gc(tenant), detail=out)
+    assert (listed.duplicated, listed.extra, listed.invitations_kept) == (1, 1, 1)
+    assert [(r["event_id"], r["action"]) for r in _rows(out)] == [
+        ("B-own", "keep"), ("B-inv", dc.KEPT_INVITEES),
+    ]
+
+    result = dc.dedupe_calendars(cfg, _gc(tenant), delete=True, invitations=True)
+    assert result.outcomes == {dc.REMOVED: 1} and tenant.declined == [(bea, "B-inv")]
+    assert tenant.deleted == [] and tenant.held(bea) == ["B-inv-other", "B-note", "B-own"]
+
+
+def test_only_recorded_copies_and_invitations_are_paired_by_subject_and_time() -> None:
+    own = _listed("E-own", subject="[TEAMS] Sync", preview="with participants")
+    invitation = {**_listed("E-inv", subject="sync", attendees=(CAROL,), organizer=BEA)}
+    plain = _listed("E-plain", subject="Sync", preview="notes")
+    meeting = _listed("E-mine", subject="Sync", attendees=(CAROL,))  # organised here
+    events = [own, invitation, plain, meeting]
+    assert dc.invitation_groups(events, {"E-own"}) == [[own, invitation]]
+    assert dc.invitation_groups(events, set()) == []  # no migrated copy of the owner's own
+    assert dc.invitation_groups([own, plain, meeting], {"E-own"}) == []  # no invitation
+
+
+def test_a_limit_stops_the_run_after_that_many(tmp_path: Path) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    tenant.event(bea, "B-x1", subject="Lunch", created="2026-12-01T10:00:00Z")
+    tenant.event(bea, "B-x2", subject="Lunch", created="2026-12-02T10:00:00Z")
+    out = tmp_path / "list.csv"
+
+    result = dc.dedupe_calendars(
+        cfg, _gc(tenant), delete=True, invitations=True, limit=1, detail=out
+    )
+    assert result.outcomes == {dc.REMOVED: 1, dc.REMOVE: 3}
+    assert (result.to_decline, result.declined) == (2, 1)  # and one plain copy to delete
+    assert len(tenant.writes()) == 1 and tenant.declined == [(bea, "B-inv1")]
+    assert {r["why"] for r in _rows(out) if r["action"] == "remove"} == {dc.OVER_THE_LIMIT}
+
+    # The next run takes up where this one stopped.
+    result = dc.dedupe_calendars(cfg, _gc(tenant), delete=True, invitations=True, limit=2)
+    assert result.outcomes == {dc.REMOVED: 2, dc.REMOVE: 1} and len(tenant.writes()) == 3
+
+
+def test_an_organizer_whose_calendars_cannot_be_read_fails_their_invitations(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    tenant.unreadable = {adam}
+    out = tmp_path / "list.csv"
+    result = dc.dedupe_calendars(
+        cfg, _gc(tenant), [UserMapping(source_id="bea@src", dest_id=BEA)],
+        delete=True, invitations=True, detail=out,
+    )
+    assert result.outcomes == {dc.FAILED: 3} and tenant.writes() == []
+    assert f"The calendars of {ADAM}, who sent invitations, could not be read" in caplog.text
+    # Asked once, not once for each invitation.
+    assert len(tenant.asked(f"{adam}/calendars")) == 1
+    assert all(f"the calendars of {ADAM} could not be read" in r["why"]
+               for r in _rows(out) if r["action"] == "failed")
+
+
+def test_an_organizer_whose_account_is_gone_keeps_their_invitations(tmp_path: Path) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    del tenant.accounts[ADAM]
+    del tenant.events[adam]
+    out = tmp_path / "list.csv"
+    result = dc.dedupe_calendars(
+        cfg, _gc(tenant), [UserMapping(source_id="bea@src", dest_id=BEA)],
+        delete=True, invitations=True, detail=out,
+    )
+    assert result.outcomes == {dc.KEPT_INVITEES: 3} and tenant.writes() == []
+    assert {r["why"] for r in _rows(out) if r["action"] == dc.KEPT_INVITEES} == {dc.NOT_FOUND}
+
+
 # ── the command ───────────────────────────────────────────────────────────── #
 
 
@@ -733,14 +965,14 @@ def test_command_lists_then_deletes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert "Read 2 mailbox(es), 2 calendar(s), 7 event(s): 3 event(s) are in the same " \
            "calendar more than once, as 4 extra copy(ies)." in text
     assert f"{ADAM}: 2 extra copy(ies) of 1 event(s)" in text
-    assert "3 can be deleted: no invitees, and not a copy the migration recorded" in text
-    assert "1 kept: they have invitees, and deleting a meeting sends" in text
+    assert "3 can be removed without anybody being notified" in text
+    assert "1 kept: meetings with invitees, which are never deleted" in text
     assert "Nothing was changed. Run the command again with --delete" in text
     assert "1 calendar(s) that belong to someone else or cannot be written to were not read" in text
     assert tenant.writes() == [] and len(_rows(out)) == 7
 
     code, text = _command(tmp_path, monkeypatch, tenant, "--output", str(out), "--delete")
-    assert code == 0 and "3 deleted" in text and "Nothing was changed" not in text
+    assert code == 0 and "3 removed" in text and "Nothing was changed" not in text
     assert tenant.held(adam) == ["E-a1"]
     assert tenant.held(bea) == ["E-b1", "E-m1", "E-m2"]
 
@@ -769,7 +1001,32 @@ def test_command_exits_1_when_something_was_left(
     assert "1 extra copy(ies)" in text
 
     code, text = _command(tmp_path, monkeypatch, tenant, "--output", out, "--delete")
-    assert code == 1 and "1 could not be checked or deleted" in text and "Traceback" not in text
+    assert code == 1 and "1 could not be checked or removed" in text and "Traceback" not in text
 
     code, text = _command(tmp_path, monkeypatch, tenant, "--output", out, "--user", "nobody@src")
     assert code == 1 and tenant.deleted == []
+
+
+def test_command_declines_invitations_when_asked_and_stops_at_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg, tenant, adam, bea = _invited(tmp_path)
+    out = str(tmp_path / "list.csv")
+
+    code, text = _command(tmp_path, monkeypatch, tenant, "--output", out)
+    assert code == 0 and "3 kept: meetings with invitees" in text
+    assert "3 of the kept ones are invitations from someone else. Add --invitations" in text
+
+    code, text = _command(tmp_path, monkeypatch, tenant, "--output", out, "--invitations")
+    assert code == 0 and tenant.writes() == []
+    assert "3 can be removed without anybody being notified (3 of them invitations a migrated " \
+           "copy sent: declined without a response, not deleted)" in text
+
+    code, text = _command(
+        tmp_path, monkeypatch, tenant, "--output", out, "--invitations", "--delete",
+        "--user", "bea@src", "--limit", "1",
+    )
+    assert code == 0 and tenant.declined == [(bea, "B-inv1")]
+    assert "1 removed (1 of them invitations" in text
+    assert "2 not removed in this run: the --limit was reached" in text
+    assert "Nothing was changed" not in text

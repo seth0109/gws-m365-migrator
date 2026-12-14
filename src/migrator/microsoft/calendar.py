@@ -113,19 +113,22 @@ def own_calendars(gc: GraphClient, ms_user_id: str) -> tuple[list[tuple[str, str
 
 
 def iter_calendar_events(
-    gc: GraphClient, ms_user_id: str, calendar_id: str
+    gc: GraphClient,
+    ms_user_id: str,
+    calendar_id: str,
+    properties: str = LISTED_EVENT_PROPERTIES,
 ) -> Iterator[dict[str, Any]]:
-    """The events of one calendar, `LISTED_EVENT_PROPERTIES` of each: single
-    events and series masters, which is what Graph lists (occurrences and
-    exceptions are only reached through their series). Start and end are in
-    UTC, since no `Prefer: outlook.timezone` is sent.
+    """The events of one calendar, `properties` of each: single events and
+    series masters, which is what Graph lists (occurrences and exceptions are
+    only reached through their series). Start and end are in UTC, since no
+    `Prefer: outlook.timezone` is sent.
 
     The listing is paged by position while the calendar stays in use, so an
     event can come back on two pages: callers must tell events apart by `id`."""
     for page in gc.paginate(
         f"/users/{ms_user_id}/calendars/{calendar_id}/events",
         user_key=ms_user_id,
-        params={"$top": str(_EVENT_PAGE), "$select": LISTED_EVENT_PROPERTIES},
+        params={"$top": str(_EVENT_PAGE), "$select": properties},
     ):
         yield from page
 
@@ -174,6 +177,30 @@ def delete_event_if_there(gc: GraphClient, ms_user_id: str, event_id: str) -> bo
         gc.delete(
             f"/users/{ms_user_id}/events/{event_id}",
             user_key=ms_user_id,
+            quiet_statuses=(404,),
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return False
+        raise
+    return True
+
+
+def decline_without_response(gc: GraphClient, ms_user_id: str, event_id: str) -> bool:
+    """Decline an invitation in an invitee's calendar and tell its organizer
+    nothing. False when there is no event at that id any more.
+
+    `sendResponse` is what keeps it quiet: Graph's `event: decline` page has
+    "true if a response is to be sent to the organizer; otherwise, false",
+    default true. This is the documented way to take an invitation off an
+    invitee's calendar; what a DELETE of one does is not on any page. The page
+    does not say where a declined event goes (Exchange takes it off the
+    calendar unless the mailbox is set to keep declined events)."""
+    try:
+        gc.post(
+            f"/users/{ms_user_id}/events/{event_id}/decline",
+            user_key=ms_user_id,
+            json={"sendResponse": False},
             quiet_statuses=(404,),
         )
     except httpx.HTTPStatusError as exc:
