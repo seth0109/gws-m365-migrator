@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+
+import httpx
 
 from .graph_client import GraphClient
 
@@ -63,6 +66,121 @@ def has_attendees(gc: GraphClient, ms_user_id: str, event_id: str) -> bool:
         params={"$select": "id,attendees"},
     )
     return bool(event.get("attendees"))
+
+
+# ── what `migrator dedupe-calendar` asks of a destination mailbox ───────────── #
+
+# Every name here is a property of the v1.0 `calendar` / `event` resource. Only
+# what is compared or shown is asked for: a full event is its whole body.
+_CALENDAR_PROPERTIES = "id,name,owner,isDefaultCalendar,canEdit"
+LISTED_EVENT_PROPERTIES = (
+    "id,subject,start,end,isAllDay,type,recurrence,location,bodyPreview,"
+    "attendees,organizer,isOrganizer,createdDateTime,iCalUId"
+)
+_CALENDAR_PAGE = 100
+_EVENT_PAGE = 50
+
+
+def _owner_address(calendar: dict[str, Any]) -> str:
+    owner = calendar.get("owner")
+    address = owner.get("address") if isinstance(owner, dict) else None
+    return address.strip().lower() if isinstance(address, str) else ""
+
+
+def own_calendars(gc: GraphClient, ms_user_id: str) -> tuple[list[tuple[str, str]], int]:
+    """(id, name) of every calendar that is this mailbox's own and can be
+    written to, and how many on its list are neither.
+
+    A calendar's `owner` is the user for one they created and the sharer for
+    one shared with them; the default calendar is always their own. The events
+    of a shared calendar are in the other person's mailbox, so nothing here
+    may be removed through this one."""
+    calendars: list[dict[str, Any]] = []
+    for page in gc.paginate(
+        f"/users/{ms_user_id}/calendars",
+        user_key=ms_user_id,
+        params={"$top": str(_CALENDAR_PAGE), "$select": _CALENDAR_PROPERTIES},
+    ):
+        calendars.extend(page)
+    mine = next((_owner_address(c) for c in calendars if c.get("isDefaultCalendar")), "")
+    own: list[tuple[str, str]] = []
+    for calendar in calendars:
+        owner = _owner_address(calendar)
+        if (mine and owner and owner != mine) or calendar.get("canEdit") is False:
+            continue
+        own.append((str(calendar["id"]), str(calendar.get("name") or calendar["id"])))
+    return own, len(calendars) - len(own)
+
+
+def iter_calendar_events(
+    gc: GraphClient, ms_user_id: str, calendar_id: str
+) -> Iterator[dict[str, Any]]:
+    """The events of one calendar, `LISTED_EVENT_PROPERTIES` of each: single
+    events and series masters, which is what Graph lists (occurrences and
+    exceptions are only reached through their series). Start and end are in
+    UTC, since no `Prefer: outlook.timezone` is sent.
+
+    The listing is paged by position while the calendar stays in use, so an
+    event can come back on two pages: callers must tell events apart by `id`."""
+    for page in gc.paginate(
+        f"/users/{ms_user_id}/calendars/{calendar_id}/events",
+        user_key=ms_user_id,
+        params={"$top": str(_EVENT_PAGE), "$select": LISTED_EVENT_PROPERTIES},
+    ):
+        yield from page
+
+
+def event_invitees(
+    gc: GraphClient, ms_user_id: str, event_id: str, *, series: bool = False
+) -> tuple[int, int] | None:
+    """(invitees of the event, changed occurrences of it that have invitees),
+    as the destination has it now; None when there is no event at that id.
+
+    Both must be 0 before an event may be deleted without anybody being
+    notified. A series can have nobody on it and still have one occurrence
+    somebody was invited to, and deleting the series deletes that occurrence:
+    with `series` its exceptions are asked for too, in the one request Graph
+    documents for them (`event: get`, "Expand a series master event" — each
+    comes back with its id and the selected properties that apply to it)."""
+    params = {"$select": "id,attendees"}
+    if series:
+        params = {
+            "$select": "id,attendees,exceptionOccurrences",
+            "$expand": "exceptionOccurrences",
+        }
+    try:
+        event = gc.get(
+            f"/users/{ms_user_id}/events/{event_id}",
+            user_key=ms_user_id,
+            params=params,
+            quiet_statuses=(404,),
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return None
+        raise
+    # An exception that comes back without the property is not known to have
+    # nobody on it, so it counts.
+    occurrences = sum(
+        1 for o in event.get("exceptionOccurrences") or [] if o.get("attendees", True)
+    )
+    return len(event.get("attendees") or []), occurrences
+
+
+def delete_event_if_there(gc: GraphClient, ms_user_id: str, event_id: str) -> bool:
+    """Delete an event. False when there is no event at that id any more,
+    which leaves nothing to do."""
+    try:
+        gc.delete(
+            f"/users/{ms_user_id}/events/{event_id}",
+            user_key=ms_user_id,
+            quiet_statuses=(404,),
+        )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            return False
+        raise
+    return True
 
 
 def find_instance(

@@ -218,6 +218,22 @@ def migrated_dest_ids(session: Session, user_email: str, workload: str) -> set[s
     return {dest_id for dest_id in found if dest_id}
 
 
+def recorded_event_ids(session: Session, user_email: str) -> set[str]:
+    """The destination id of every calendar event the state database has a copy
+    of for a user. The calendar job files events under one workload for each
+    source calendar (`calendar:<id>`), and unlike mail a row that is not `done`
+    still names a copy that exists: an update that failed keeps its `dest_id`,
+    and the next pass PATCHes that event."""
+    found = session.execute(
+        select(ItemMap.dest_id).where(
+            ItemMap.user_email == user_email,
+            ItemMap.workload.startswith("calendar:", autoescape=True),
+            ItemMap.dest_id.is_not(None),
+        )
+    ).scalars()
+    return {dest_id for dest_id in found if dest_id}
+
+
 def get_item_hash(session: Session, user_email: str, workload: str, source_id: str) -> str | None:
     return session.execute(
         select(ItemMap.source_hash)

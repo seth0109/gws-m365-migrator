@@ -854,6 +854,111 @@ def dedupe(
         raise typer.Exit(1)
 
 
+@app.command("dedupe-calendar")
+def dedupe_calendar(
+    config: Annotated[Path, _CONFIG_OPT] = Path("config.yaml"),
+    user: Annotated[str | None, _USER_OPT] = None,
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", help="CSV of every duplicated event and its copies"),
+    ] = Path("dedupe_calendar_manifest.csv"),
+    delete: Annotated[
+        bool,
+        typer.Option(
+            "--delete",
+            help="Delete the extra copies that have no invitees and that the migration has "
+            "no record of (default: only list them)",
+        ),
+    ] = False,
+) -> None:
+    """List duplicate events in destination calendars; with --delete, delete
+    the extra copies nobody is notified about.
+
+    Two events are duplicates when they are in the same calendar and have the
+    same subject, start, end, recurrence, location and text. A copy with
+    invitees is never deleted (its invitees would get a cancellation), nor is
+    the copy the state database records. A deleted event is not known to be
+    recoverable: run it without --delete first and read the list.
+    """
+    from rich.markup import escape
+
+    from . import dedupe_calendar as found
+
+    orch = _build_orchestrator(config)
+    users = _filter_users(orch.config, user)
+    try:
+        with orch.dest_graph_client() as gc:
+            result = found.dedupe_calendars(
+                orch.config, gc, users, delete=delete, detail=output
+            )
+    except httpx.HTTPStatusError as exc:  # e.g. the app may not read the directory
+        console.print(f"[red]{escape(_explain_graph_error(exc))}")
+        raise typer.Exit(1) from exc
+
+    read = (
+        f"Read {result.mailboxes} mailbox(es), {result.calendars:,} calendar(s), "
+        f"{result.events:,} event(s)"
+    )
+    if result.extra:
+        console.print(
+            f"{read}: {result.duplicated:,} event(s) are in the same calendar more than "
+            f"once, as {result.extra:,} extra copy(ies).",
+            highlight=False,
+        )
+    else:
+        console.print(f"{read}: no event is in the same calendar twice.", highlight=False)
+    shown = 20
+    busiest = sorted(result.by_user.items(), key=lambda kv: (-kv[1][1], kv[0]))
+    if len(busiest) > 1:
+        for name, (duplicated, extra) in busiest[:shown]:
+            console.print(
+                f"  {escape(name)}: {extra:,} extra copy(ies) of {duplicated:,} event(s)",
+                highlight=False,
+            )
+        if len(busiest) > shown:
+            console.print(f"  and {len(busiest) - shown} more mailbox(es)", highlight=False)
+    wording = {
+        found.REMOVE: "[bold]{n}[/bold] can be deleted: no invitees, and not a copy the "
+        "migration recorded",
+        found.REMOVED: "[green]{n} deleted",
+        found.GONE: "{n} no longer there: deleted since the calendar was listed",
+        found.KEPT_INVITEES: "[yellow]{n} kept: they have invitees, and deleting a meeting "
+        "sends its invitees a cancellation",
+        found.KEPT_RECORDED: "[yellow]{n} kept: the state database records them as migrated "
+        "copies, which the calendar job still updates",
+        found.FAILED: "[red]{n} could not be checked or deleted; see the lines above",
+    }
+    for outcome in found.OUTCOMES:
+        if result.outcomes[outcome]:
+            count = f"{result.outcomes[outcome]:,}"
+            console.print("  " + wording[outcome].replace("{n}", count), highlight=False)
+    if result.extra:
+        console.print(
+            f"Each event, its copies and what becomes of each are in {escape(str(output))}.",
+            highlight=False,
+        )
+    if result.outcomes[found.REMOVE]:
+        console.print(
+            "Nothing was changed. Run the command again with --delete to delete the copies "
+            "that can be; a deleted event is not known to be recoverable, so read the list "
+            "first."
+        )
+    if result.calendars_skipped:
+        console.print(
+            f"{result.calendars_skipped} calendar(s) that belong to someone else or cannot be "
+            "written to were not read.",
+            highlight=False,
+        )
+    if result.failed_accounts:
+        console.print(
+            f"[red]{result.failed_accounts} mailbox(es) were not found or their calendars "
+            "could not be read to the end (see the lines above), so there may be more "
+            "duplicates than these."
+        )
+    if result.failed_accounts or result.outcomes[found.FAILED]:
+        raise typer.Exit(1)
+
+
 @app.command("init-config")
 def init_config(
     source_type: Annotated[

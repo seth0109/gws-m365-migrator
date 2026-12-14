@@ -4,6 +4,33 @@ Open work items identified during review, roughly ordered by data-fidelity
 impact. None of the **Open** items are wired up yet — treat as the backlog.
 This file is the single source of truth for the backlog (`CLAUDE.md` points here).
 
+## Recently completed (2026-12-14 calendar dedupe)
+
+- **`migrator dedupe-calendar` finds duplicate events in destination
+  calendars** by reading them: same calendar, same subject, start, end,
+  all-day flag, single event or series with the same recurrence, location and
+  beginning of the text (`bodyPreview`). An event has no identifier that
+  survives being written twice, so everything a person would tell two events
+  apart by is compared; an event without a subject is never matched. It lists
+  by default and writes `dedupe_calendar_manifest.csv`.
+- **`--delete` only deletes a copy nothing depends on.** An event cannot be
+  put aside like a message: the one way out of a calendar is `event: delete`,
+  whose page says that deleting a meeting from its organizer's calendar sends
+  the invitees a cancellation and does not say that a deleted event can be
+  brought back. So a copy with invitees always stays, a copy the state
+  database records always stays (the calendar job addresses that id), and of
+  the rest the oldest stays unless one of those two is there. Before a delete
+  the copy is asked for again: gone, invited to since, or — for a series — a
+  changed occurrence with invitees (`$expand=exceptionOccurrences`, the
+  request Graph documents) all leave it where it is; and the copy that is to
+  stay is checked to still exist. Calendars that belong to someone else or
+  are read-only are not read. Each delete is logged. (`dedupe_calendar.py`,
+  the reads in `microsoft/calendar.py`, `state/db.py:recorded_event_ids`.)
+- Tests: `tests/test_dedupe_calendar.py`, against a tenant model behind a
+  real `GraphClient` that fails the test on a delete that would notify
+  anybody. **Not run against a live tenant**: see the open item on what it
+  does not reach.
+
 ## Recently completed (2026-12-11 calendar events without invitees)
 
 - **`workloads.calendar.invitations: none`, the new default: every event is
@@ -485,6 +512,41 @@ Found on a live commercial → GCC High cutover.
   next pass recreates them as appointments. If a cancellation is sent,
   they stay. Either way what the invitations of those runs put on other
   people's calendars can only be removed by a cancellation.
+  `dedupe-calendar` lists these copies where one calendar has the event more
+  than once (`kept: has invitees`, with `organizer` / `is_organizer` saying
+  whether it is the owner's copy or an invitation a colleague's copy sent)
+  and deletes none of them.
+
+- **`dedupe-calendar`: what it does not reach.** (a) Duplicates that have
+  invitees stay, which is every duplicate the runs with invitees made: a
+  mailbox's own copy next to the invitations its colleagues' copies sent.
+  Whether deleting an invitation from an *attendee's* calendar tells the
+  organizer anything is not on Graph's `event: delete` page. **Change adds:**
+  try it on a pilot mailbox with one test invitee (the same test as
+  `permanentDelete` above); if nothing is sent, let `--delete` take the
+  copies with `is_organizer: no` whose organizer is a migrated account.
+  (b) Two copies the state database both records stay (the source has the
+  event twice, or two mappings into one account). (c) A recorded appointment
+  next to a live meeting of the same event (an organizer outside the
+  migration sent an update after cutover) stays, because the calendar job
+  fails an event whose recorded copy is gone (next item). (d) The request for
+  a series' changed occurrences is taken from the `event: get` page and has
+  not met a live tenant: if a cloud refuses it, duplicate series are reported
+  as `failed` and not deleted. (e) Matching includes `bodyPreview` and the
+  location, so a copy whose text was edited at the destination is not
+  matched. (f) Occurrences are not compared, only single events and series.
+
+- **A migrated event that is gone at the destination fails every later
+  pass in which its source event changes.** `calendar_job` PATCHes the
+  recorded `dest_id` (or asks it for its invitees first), a 404 is caught as
+  any other error, the item is `failed` with its `dest_id` kept, and the
+  cursor is held, so the next delta meets it again. A user who deletes a
+  migrated event in the new mailbox is enough. The mail job treats the same
+  situation as "moved or deleted by the user" and leaves it alone.
+  **Change adds:** a 404 on the recorded copy of an event is recorded and
+  left alone (not recreated: the user removed it), as for mail; then
+  `dedupe-calendar` may also remove a recorded copy that has a better one
+  next to it.
 
 - **A meeting without a Teams link loses its invitee list without a
   trace.** By decision: only Teams meetings get `[TEAMS] ` and the
@@ -520,9 +582,9 @@ Found on a live commercial → GCC High cutover.
   are not matched. (c) A recorded copy that `dedupe` moves away leaves
   `ItemMap.dest_id` pointing at an id that is gone; the mail job treats that
   as "moved by the user", so that message gets no more read/flag replay.
-  (d) Mail only: a second full pass also duplicates contacts, files and
-  events, and events must not be removed by deleting them (Exchange sends
-  cancellations). **Change adds:** re-point the row at the copy that stays;
+  (d) A second full pass also duplicates contacts and files, which neither
+  reaches (events: `dedupe-calendar`, with its own limits above).
+  **Change adds:** re-point the row at the copy that stays;
   a contacts and a files dedupe; a second matching rule for messages without
   their original Message-ID, if a tenant turns out to need it.
 
